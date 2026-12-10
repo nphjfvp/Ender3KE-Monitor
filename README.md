@@ -51,13 +51,9 @@ tools/gen_codes.py             überträgt die Fehlercodes aus der Desktop-App n
 
 ## Neue Version veröffentlichen
 
-```bash
-# VERSION in desktop/ender3ke_monitor.py anpassen (wird beim Build ohnehin aus dem Tag gesetzt)
-git tag v2.5
-git push origin v2.5
-```
-
-GitHub Actions baut dann beide Apps und legt das Release an; die installierten Apps finden es von selbst.
+`VERSION` oben in `desktop/ender3ke_monitor.py` erhöhen (z. B. `"2.5"`) und auf `main` pushen.
+GitHub Actions merkt, dass es `v2.5` noch nicht gibt, baut EXE und APK und legt das Release an –
+die installierten Apps finden es von selbst. Pushes ohne neue Version bauen nichts.
 
 **Signaturschlüssel:** `android/release.keystore` liegt bewusst im Repo, damit jede Version mit demselben
 Schlüssel signiert ist (sonst lässt Android kein Update über eine alte Version zu). Nachteil: Jeder könnte eine

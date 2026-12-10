@@ -2,7 +2,7 @@ plugins {
     id "com.android.application"
 }
 
-// Version kommt beim Release aus dem Git-Tag (vX.Y), versionCode aus der Build-Nummer
+// Version kommt beim Release aus desktop/ender3ke_monitor.py (VERSION), versionCode aus der Build-Nummer
 def appVersionName = project.findProperty("appVersionName") ?: "2.4"
 def appVersionCode = (project.findProperty("appVersionCode") ?: "1").toInteger()
 def ksPass = System.getenv("KS_PASS") ?: "ender3ke-monitor"

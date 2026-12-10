@@ -1,35 +1,45 @@
 name: Build und Release
 
-# Tag vX.Y pushen -> baut Windows-EXE und Android-APK und veröffentlicht sie als Release.
-# Die Apps finden darüber ihre Updates. Manuell starten (workflow_dispatch) baut nur, ohne Release.
+# Release = VERSION in desktop/ender3ke_monitor.py erhöhen und auf main pushen.
+# Gibt es für diese Version noch kein Release, baut der Workflow Windows-EXE und Android-APK
+# und veröffentlicht sie als Release vX.Y – die installierten Apps finden es von selbst.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' desktop/ender3ke_monitor.py | head -1)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"; echo "Release v$V gibt es schon – nichts zu tun"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"; echo "Neues Release v$V"
+          fi
+
   windows:
+    needs: version
+    if: needs.version.outputs.new == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Version aus dem Tag eintragen
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          python - "${GITHUB_REF_NAME#v}" <<'PY'
-          import pathlib, re, sys
-          p = pathlib.Path("desktop/ender3ke_monitor.py")
-          s = p.read_text(encoding="utf-8")
-          s = re.sub(r'^VERSION = "[^"]*"', 'VERSION = "%s"' % sys.argv[1], s, count=1, flags=re.M)
-          p.write_text(s, encoding="utf-8")
-          PY
-          grep -m1 '^VERSION' desktop/ender3ke_monitor.py
       - name: EXE bauen
         run: |
           pip install websocket-client pyinstaller
@@ -42,6 +52,8 @@ jobs:
             desktop/ender3ke_monitor.py
 
   android:
+    needs: version
+    if: needs.version.outputs.new == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,9 +68,7 @@ jobs:
         run: python3 tools/gen_codes.py
       - name: APK bauen
         run: |
-          V="dev"
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; fi
-          gradle -p android assembleRelease -PappVersionName="$V" -PappVersionCode="${{ github.run_number }}"
+          gradle -p android assembleRelease -PappVersionName="${{ needs.version.outputs.version }}" -PappVersionCode="${{ github.run_number }}"
           cp android/app/build/outputs/apk/release/app-release.apk Ender3KE-Monitor.apk
       - uses: actions/upload-artifact@v4
         with:
@@ -66,8 +76,7 @@ jobs:
           path: Ender3KE-Monitor.apk
 
   release:
-    needs: [windows, android]
-    if: github.ref_type == 'tag'
+    needs: [version, windows, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -78,8 +87,11 @@ jobs:
         run: find dist -type f -exec cp {} . \; && ls -la *.exe *.apk *.py
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Ender 3 V3 KE Monitor ${{ needs.version.outputs.version }}
+          generate_release_notes: true
           files: |
             Ender3KE-Monitor.exe
             Ender3KE-Monitor.apk
             ender3ke_monitor.py
-          generate_release_notes: true
