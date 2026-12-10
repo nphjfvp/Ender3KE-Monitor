@@ -1,0 +1,85 @@
+name: Build und Release
+
+# Tag vX.Y pushen -> baut Windows-EXE und Android-APK und veröffentlicht sie als Release.
+# Die Apps finden darüber ihre Updates. Manuell starten (workflow_dispatch) baut nur, ohne Release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Version aus dem Tag eintragen
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          python - "${GITHUB_REF_NAME#v}" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path("desktop/ender3ke_monitor.py")
+          s = p.read_text(encoding="utf-8")
+          s = re.sub(r'^VERSION = "[^"]*"', 'VERSION = "%s"' % sys.argv[1], s, count=1, flags=re.M)
+          p.write_text(s, encoding="utf-8")
+          PY
+          grep -m1 '^VERSION' desktop/ender3ke_monitor.py
+      - name: EXE bauen
+        run: |
+          pip install websocket-client pyinstaller
+          pyinstaller --onefile --windowed --name Ender3KE-Monitor --icon desktop/icon.ico desktop/ender3ke_monitor.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/Ender3KE-Monitor.exe
+            desktop/ender3ke_monitor.py
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Fehlercodes aus der Desktop-App übernehmen
+        run: python3 tools/gen_codes.py
+      - name: APK bauen
+        run: |
+          V="dev"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          gradle -p android assembleRelease -PappVersionName="$V" -PappVersionCode="${{ github.run_number }}"
+          cp android/app/build/outputs/apk/release/app-release.apk Ender3KE-Monitor.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: Ender3KE-Monitor.apk
+
+  release:
+    needs: [windows, android]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Dateien einsammeln
+        run: find dist -type f -exec cp {} . \; && ls -la *.exe *.apk *.py
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Ender3KE-Monitor.exe
+            Ender3KE-Monitor.apk
+            ender3ke_monitor.py
+          generate_release_notes: true

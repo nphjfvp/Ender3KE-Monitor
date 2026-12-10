@@ -1,0 +1,51 @@
+plugins {
+    id "com.android.application"
+}
+
+// Version kommt beim Release aus dem Git-Tag (vX.Y), versionCode aus der Build-Nummer
+def appVersionName = project.findProperty("appVersionName") ?: "2.4"
+def appVersionCode = (project.findProperty("appVersionCode") ?: "1").toInteger()
+def ksPass = System.getenv("KS_PASS") ?: "ender3ke-monitor"
+
+android {
+    namespace "de.nphjfvp.ender3ke"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "de.nphjfvp.ender3ke"
+        minSdk 26
+        targetSdk 35
+        versionCode appVersionCode
+        versionName appVersionName
+    }
+
+    signingConfigs {
+        release {
+            // Fester Schlüssel, damit Updates über alte Versionen installiert werden können
+            storeFile rootProject.file("release.keystore")
+            storePassword ksPass
+            keyAlias "ke"
+            keyPassword ksPass
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation "androidx.core:core:1.13.1"
+}

@@ -1,0 +1,680 @@
+/* Ender 3 V3 KE Monitor – Android-Oberfläche (läuft in der WebView der App, zum Testen auch im Browser).
+   Logik entspricht desktop/ender3ke_monitor.py. Verbindung: ws://<IP>:9999 (Creality-Schnittstelle ab Werk). */
+"use strict";
+
+const REPO = "nphjfvp/ender3ke-monitor";
+const Bridge = window.Android || null;              // von MainActivity bereitgestellt
+const APP_VERSION = Bridge ? Bridge.version() : "dev";
+
+// ---------------------------------------------------------------------------
+// Konstanten (aus der Creality-Stock-Konfiguration des KE abgeleitet)
+// ---------------------------------------------------------------------------
+const TEMPS = [["nozzleTemp", "targetNozzleTemp", "Düse"], ["bedTemp0", "targetBedTemp0", "Bett"]];
+// shortcut: Bedeutung aus echten Logs abgeleitet (0/1/3), andere Werte roh anzeigen, bis sie beobachtet sind
+const STATE_NAMES = { 0: "bereit", 1: "Druck/Start läuft", 3: "abgebrochen (Fehler)" };
+const PHASES = [[[110, 83], "Z-Referenzfahrt mit dem CR-Touch (Sonde über Bettmitte)"],
+                [[110, 110], "Bettmitte – nach Z-Referenz bzw. Kalibrierung/Z-Offset mit Dehnungsmessstreifen"]];
+const Z_HOMED = [110, 110, 5];
+const NOISY = /temp|time|progress|position|speed|flow|layer|length|pct|fan/i;
+const WATCH = /err|state|status|warn|fault|abnormal|fail|home|level|selftest/i;
+const WIKI = c => `https://wiki.creality.com/en/ender-series/ender-3-v3-ke/troubleshooting/${c}-error-trouble-shooting`;
+
+// ---------------------------------------------------------------------------
+// Hilfsfunktionen
+// ---------------------------------------------------------------------------
+const $ = id => document.getElementById(id);
+const nowS = () => Date.now() / 1000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hms = t => new Date((t || nowS()) * 1000).toLocaleTimeString("de-DE");
+const stamp = () => new Date().toLocaleString("de-DE");
+function num(v) { const n = parseFloat(v); return Number.isFinite(n) ? n : null; }
+function parsePos(t) {
+  const m = /X:\s*(-?[\d.]+)\s*Y:\s*(-?[\d.]+)\s*Z:\s*(-?[\d.]+)/.exec(String(t || ""));
+  return m ? [+m[1], +m[2], +m[3]] : null;
+}
+const fmtPos = p => p ? `X${+p[0].toFixed(2)} Y${+p[1].toFixed(2)} Z${+p[2].toFixed(2)}` : "–";
+function near(a, b, tol = 1.5) { return !!a && b.every((v, i) => Math.abs(a[i] - v) <= tol); }
+function phaseOf(p) {
+  if (!p) return null;
+  for (const [xy, name] of PHASES) if (near(p.slice(0, 2), xy)) return name;
+  if (p[0] < 0) return "X-Referenzfahrt (Endstopp links)";
+  if (p[1] < 0) return "Y-Referenzfahrt (Endstopp vorne)";
+  return null;
+}
+function axesOf(v) { const o = {}; for (const m of String(v || "").matchAll(/([XYZ]):\s*(\d)/g)) o[m[1]] = m[2]; return o; }
+function homeText(v) {
+  const a = axesOf(v);
+  return ["X", "Y", "Z"].filter(k => k in a).map(k => `${k} ${a[k] === "1" ? "ja" : "nein"}`).join(", ") || "–";
+}
+const stateText = v => (v in STATE_NAMES ? `${v} ${STATE_NAMES[v]}` : String(v ?? "–"));
+function pstdev(a) { const m = a.reduce((s, x) => s + x, 0) / a.length; return Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / a.length); }
+
+function load(key, def) { try { const v = localStorage.getItem(key); return v === null ? def : JSON.parse(v); } catch (e) { return def; } }
+function save(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { /* Speicher voll/gesperrt */ } }
+
+function explainCode(code) {
+  const [title, steps] = (window.ERROR_CODES || {})[code] || ["Unbekannter Code – nicht in der Tabelle", []];
+  return [`key ${code}: ${title}`, ...steps.map(s => `   → ${s}`), `   Wiki: ${WIKI(code)}`];
+}
+function warmLimit() {
+  const runs = (load("diag", {})["Wärme-Test"] || []);
+  for (let i = runs.length - 1; i >= 0; i--) if (runs[i].grenze) return runs[i].grenze;
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Live-Anomalieerkennung
+// ---------------------------------------------------------------------------
+class Detector {
+  constructor() { this.samples = { nozzleTemp: [], bedTemp0: [] }; this.reached = {}; this.reachedAt = {}; this.last = {}; this.anomalies = []; }
+  once(kind, key, t, every) { const k = kind + key; if (t - (this.last[k] ?? -1e9) < every) return false; this.last[k] = t; return true; }
+  feed(t, data, state) {
+    const out = [];
+    for (const [key, tkey, name] of TEMPS) {
+      if (!(key in data)) continue;
+      const cur = num(data[key]); if (cur === null) continue;
+      const target = num(state[tkey]) || 0;
+      const s = this.samples[key]; const prev = s[s.length - 1];
+      s.push([t, cur, target]); if (s.length > 1200) s.shift();
+      if ((cur < -5 || cur > 320) && this.once("unpl", key, t, 60))
+        out.push(["alarm", `${name}: unplausibler Messwert ${cur.toFixed(1)} °C – Thermistor offen/Kurzschluss, Kabel prüfen`]);
+      if (prev && t - prev[0] < 5 && Math.abs(cur - prev[1]) > 10 && this.once("jump", key, t, 30))
+        out.push(["warn", `${name}: Sprung ${prev[1].toFixed(1)} → ${cur.toFixed(1)} °C in ${(t - prev[0]).toFixed(1)} s – typisch für Wackelkontakt am Thermistor`]);
+      if (target <= 0 || this.reached[key] !== target) delete this.reached[key];
+      if (target > 0 && Math.abs(cur - target) < 3 && !(key in this.reached)) { this.reached[key] = target; this.reachedAt[key] = t; }
+      const reached = key in this.reached;
+      if (reached && cur < target - 10 && this.once("drop", key, t, 60))
+        out.push(["alarm", `${name}: ${cur.toFixed(1)} °C bei Soll ${target} °C – fällt ab! Vorstufe zu Thermal Runaway (Lüfter, Silikonsocke, Heizpatrone, Thermistor)`]);
+      if (reached && cur > target + 8 && this.once("over", key, t, 120))
+        out.push(["warn", `${name}: Überschwingen auf ${cur.toFixed(1)} °C (Soll ${target}) – PID-Tuning empfohlen`]);
+      if (!reached && target > 0 && cur < target - 15) {
+        const w = s.filter(x => t - x[0] <= 45);
+        if (w.length && t - w[0][0] >= 40 && w.every(x => x[2] === target)) {
+          const rise = cur - w[0][1];
+          if (rise < 2 && this.once("stall", key, t, 120))
+            out.push(["alarm", `${name}: heizt kaum (${rise >= 0 ? "+" : ""}${rise.toFixed(1)} °C in 45 s, Soll ${target} °C) – Heizpatrone/Heizbett, Stecker, MOSFET prüfen`]);
+        }
+      }
+      if (reached && t - this.reachedAt[key] >= 60) {
+        const hold = s.filter(x => t - x[0] <= 60).map(x => x[1]);
+        if (hold.length >= 10) {
+          const sd = pstdev(hold);
+          if (sd > 1.5 && this.once("osc", key, t, 600))
+            out.push(["warn", `${name}: Temperatur unruhig (σ ${sd.toFixed(1)} °C über 60 s) – PID-Tuning oder Thermistor locker`]);
+        }
+      }
+    }
+    for (const [, text] of out) this.anomalies.push([stamp(), text]);
+    return out;
+  }
+  tick(t, state) {
+    const stale = {};
+    for (const [key] of TEMPS) { const s = this.samples[key]; if (key in state && (!s.length || t - s[s.length - 1][0] >= 2)) stale[key] = state[key]; }
+    return Object.keys(stale).length ? this.feed(t, stale, state) : [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Verbindung zum Drucker
+// ---------------------------------------------------------------------------
+class Printer {
+  constructor(ip, emit) {
+    Object.assign(this, { ip, emit, state: {}, changed: {}, history: [], events: [], positions: [],
+      detector: new Detector(), lastErr: [0, 0], errState: null, attemptStart: null, sessionErrors: [],
+      running: true, connected: false, lastMsg: 0, msgTimes: [], inGap: false, gaps: [], ws: null });
+    this.timer = setInterval(() => this.watchdog(), 2000);
+  }
+  connect() {
+    if (!this.running) return;
+    let ws;
+    try { ws = new WebSocket(`ws://${this.ip}:9999`); } catch (e) { this.emit("warn", `Verbindung: ${e.message}`); return; }
+    this.ws = ws;
+    ws.onopen = () => { this.connected = true; this.lastMsg = nowS(); this.emit("info", `Verbunden mit ${this.ip}:9999`); };
+    ws.onmessage = ev => this.handle(String(ev.data));
+    ws.onerror = () => { if (!this.connected) this.emit("warn", "Drucker nicht erreichbar – IP und WLAN prüfen"); };
+    ws.onclose = () => {
+      if (this.connected && this.running) this.emit("warn", "Verbindung getrennt – neuer Versuch in 5 s");
+      this.connected = false;
+      if (this.running) setTimeout(() => this.connect(), 5000);
+    };
+  }
+  stop() { this.running = false; clearInterval(this.timer); try { this.ws && this.ws.close(); } catch (e) { /* egal */ } }
+  watchdog() {
+    for (const [l, x] of this.detector.tick(nowS(), this.state)) this.emit(l, x);
+    if (this.connected && nowS() - this.lastMsg > 30 && !this.inGap) {
+      this.inGap = true; this.emit("alarm", "Seit 30 s keine Daten vom Drucker – WLAN-Aussetzer oder Drucker hängt");
+    }
+  }
+  dataRate() { const t = nowS(); this.msgTimes = this.msgTimes.filter(x => t - x <= 60); return this.msgTimes.length; }
+  send(cmd, quiet = false) {
+    if (!quiet) this.emit("info", `> ${cmd}`);
+    if (this.ws && this.ws.readyState === 1) { this.ws.send(JSON.stringify({ method: "set", params: { gcodeCmd: cmd } })); return true; }
+    this.emit("warn", "Nicht verbunden – Befehl nicht gesendet"); return false;
+  }
+  handle(msg) {
+    const t = nowS();
+    if (this.inGap) { this.inGap = false; this.gaps.push([stamp(), Math.round(t - this.lastMsg)]); this.emit("info", `Daten wieder da nach ${(t - this.lastMsg).toFixed(0)} s`); }
+    this.lastMsg = t; this.msgTimes.push(t);
+    if (msg.includes("heart_beat")) { this.ws && this.ws.send("ok"); return; }   // sonst trennt der Drucker
+    let data; try { data = JSON.parse(msg); } catch (e) { return; }
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    const first = Object.keys(this.state).length === 0, oldState = this.state.state;
+    for (const [k, v] of Object.entries(data)) {
+      const old = this.state[k];
+      if (!(k in this.state) || JSON.stringify(old) === JSON.stringify(v)) continue;   // erstes Paket ist kein Wechsel
+      this.changed[k] = t;
+      if (!NOISY.test(k) && k !== "err") { this.events.push([t, k, old, v]); if (this.events.length > 500) this.events.shift(); }
+      if (k === "autohome") this.emit("dim", `Referenzfahrt: ${homeText(v)}  (${v})`);
+      else if (k === "state") this.emit("dim", `Zustand: ${stateText(old)} → ${stateText(v)}`);
+      else if (k !== "err" && WATCH.test(k) && typeof v !== "object") this.emit("dim", `${k}: ${old} → ${v}`);
+    }
+    const pos = parsePos(data.curPosition);
+    if (pos && !(this.positions.length && near(this.positions[this.positions.length - 1][1], pos, 0.001))) {
+      this.positions.push([t, pos]); if (this.positions.length > 600) this.positions.shift();
+    }
+    Object.assign(this.state, data);
+    const s = this.state;
+    this.history.push([t, num(s.nozzleTemp), num(s.targetNozzleTemp), num(s.bedTemp0), num(s.targetBedTemp0), s.state]);
+    if (this.history.length > 6000) this.history.shift();
+    const newState = s.state;
+    if (newState === 1 && oldState !== undefined && oldState !== 1) {
+      this.attemptStart = t; this.emit("info", "Druckstart erkannt – Ablauf wird mitgeschnitten");
+      const lim = warmLimit(), cur = num(s.nozzleTemp);
+      if (lim && cur !== null && cur > lim.duese)
+        this.emit("alarm", `Druckstart mit warmem Kopf: Düse ${cur.toFixed(0)} °C – im Wärme-Test ging die Z-Referenz erst unter ${lim.duese.toFixed(0)} °C wieder. 2194 ist wahrscheinlich.`);
+    }
+    let reported = false;
+    const err = data.err;
+    if (err && typeof err === "object") {
+      const ident = [err.errcode || 0, err.key || 0];
+      const any = ident.some(Boolean), sameAsLast = ident[0] === this.lastErr[0] && ident[1] === this.lastErr[1];
+      if (any && !sameAsLast) { this.onError(ident, first, false); reported = true; }
+      else if (!any && this.lastErr.some(Boolean)) this.emit("info", "Fehler am Drucker quittiert");
+      this.lastErr = ident;
+    }
+    // gleicher Code bleibt stehen -> Wiederholung am Zustandswechsel erkennen
+    if (!reported && this.lastErr.some(Boolean) && newState !== oldState && newState === this.errState && oldState !== undefined)
+      this.onError(this.lastErr, false, true);
+    for (const [l, x] of this.detector.feed(t, data, s)) this.emit(l, x);
+    this.emit("status", s);
+  }
+  onError(ident, atConnect, again) {
+    const [errcode, key] = ident, code = key || errcode, t = nowS();
+    this.errState = this.state.state;
+    const lines = explainCode(code);
+    this.sessionErrors.push([stamp(), code, lines[0]]);
+    this.emit("error", `Druckerfehler${again ? " ERNEUT" : ""}: key=${key}, errcode=${errcode}`);
+    lines.forEach(l => this.emit("warn", l));
+    const stats = load("stats", {});
+    if (atConnect) this.emit("info", "   Der Fehler stand beim Verbinden schon an – neuen Versuch starten, dann wird der Ablauf aufgezeichnet.");
+    else {
+      const earlier = stats[code] || [];
+      if (earlier.length) this.emit("warn", `   Schon ${earlier.length}x aufgetreten, zuletzt ${earlier[earlier.length - 1]}`);
+      stats[code] = [...earlier, stamp()].slice(-200); save("stats", stats);
+    }
+    const a = this.failureAnalysis(t, atConnect);
+    a.text.forEach(l => this.emit("info", "   " + l));
+    const snaps = load("snaps", []);
+    const prev = [...snaps].reverse().find(x => x.code === code && x.position);
+    if (prev && a.position) {
+      const same = near(a.position, prev.position, 2);
+      this.emit("warn", `   Letzter Fehler ${code} (${prev.zeit}): Kopf bei ${fmtPos(prev.position)}` +
+        (prev.dauer_s ? `, nach ${prev.dauer_s} s` : "") +
+        (same ? " → GLEICHE Stelle: reproduzierbar, eher Sensor/Mechanik" : " → andere Stelle: eher Wackelkontakt/Kabel"));
+    }
+    snaps.push({ code, zeit: stamp(), position: a.position || null, dauer_s: a.dauer_s || null, phase: a.phase || null,
+                 text: [lines[0], ...a.text], status: { ...this.state } });
+    save("snaps", snaps.slice(-15));
+  }
+  failureAnalysis(now, atConnect) {
+    const out = [], res = {};
+    const start = this.attemptStart && now - this.attemptStart < 900 ? this.attemptStart : null;
+    if (start && !atConnect) { res.dauer_s = Math.round(now - start); out.push(`Abbruch ${res.dauer_s} s nach dem Druckstart`); }
+    const pos = parsePos(this.state.curPosition);
+    if (pos) {
+      res.position = pos; out.push(`Kopfposition beim Fehler: ${fmtPos(pos)}`);
+      const ph = phaseOf(pos); if (ph) { res.phase = ph; out.push(`→ Phase laut KE-Konfiguration: ${ph}`); }
+    }
+    const homes = this.events.filter(e => e[1] === "autohome" && (!start || e[0] >= start)).map(e => e[3]);
+    out.push(`Referenzfahrt beim Fehler: ${homeText(this.state.autohome)}`);
+    const best = homes.reduce((b, v) => (String(v).split(":1").length > String(b).split(":1").length ? v : b), this.state.autohome);
+    const ax = axesOf(best);
+    if (ax.X === "1" && ax.Y === "1" && ax.Z !== "1") out.push("→ X und Y wurden referenziert, Z nie: die Z-Referenzfahrt mit dem CR-Touch ist gescheitert");
+    else if (homes.length && ax.Z === "1") out.push("→ Alle Achsen waren referenziert – Fehler danach (Kalibrierung/Z-Offset/Leveling)");
+    if (this.state.autoLevelResult) out.push(`autoLevelResult: ${this.state.autoLevelResult}`);
+    const moves = this.positions.filter(p => !start || p[0] >= start).slice(-6).map(p => p[1]);
+    if (moves.length >= 2) {
+      out.push("Letzte Kopfpositionen: " + moves.map(fmtPos).join(" → "));
+      const z0 = moves[0][2], z1 = moves[moves.length - 1][2];
+      if (z1 < z0 - 0.5) out.push(`→ Z-Anzeige sank von ${z0} auf ${z1} mm und blieb stehen (ohne Z-Referenz nur relativ aussagekräftig)`);
+    }
+    const steps = this.events.filter(e => (!start || e[0] >= start - 2) && now - e[0] <= 600).slice(-12);
+    if (steps.length) { out.push("Ablauf:"); steps.forEach(e => out.push(`   ${hms(e[0])}  ${e[1]}: ${e[2]} → ${e[3]}`)); }
+    res.text = out; return res;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnose-Tests (gleicher Ablauf wie in der Windows-App)
+// ---------------------------------------------------------------------------
+class Diag {
+  constructor(p, emit, ask) { Object.assign(this, { p, emit, ask, abort: false, pathOk: false }); }
+  saveResult(test, result) {
+    const all = load("diag", {}); const prev = (all[test] || []).slice(-1)[0] || null;
+    (all[test] = all[test] || []).push(result); all[test] = all[test].slice(-30); save("diag", all); return prev;
+  }
+  async wait(sec) { const end = Date.now() + sec * 1000; while (Date.now() < end) { if (this.abort) return true; await sleep(Math.min(250, end - Date.now())); } return this.abort; }
+  async waitUntil(cond, sec) {
+    const end = Date.now() + sec * 1000;
+    while (Date.now() < end) { if (this.abort) return "abbruch"; const r = cond(); if (r) return r; await sleep(250); }
+    return "timeout";
+  }
+  axes() { return axesOf(this.p.state.autohome); }
+  temps() { return [num(this.p.state.nozzleTemp), num(this.p.state.bedTemp0)]; }
+  async checkPath() {
+    if (this.pathOk) return true;
+    const t0 = nowS(); this.p.send("M140 S30", true);
+    const r = await this.waitUntil(() => num(this.p.state.targetBedTemp0) === 30 || null, 8);
+    this.p.send("M140 S0", true);
+    if (r === true) { this.pathOk = true; this.emit("dim", `Befehlsweg ok (${(nowS() - t0).toFixed(1)} s)`); return true; }
+    this.emit("alarm", "Befehle über WLAN kommen nicht an (Bett-Sollwert änderte sich nicht) – Test abgebrochen"); return false;
+  }
+  failed(t0) {
+    const c = this.p.changed;
+    if ((c.err || 0) > t0 || ((c.state || 0) > t0 && this.p.state.state === 3)) return true;
+    const ax = this.axes();
+    return (c.autohome || 0) > t0 && Object.keys(ax).length > 0 && Object.values(ax).every(v => v === "0");
+  }
+  async homeResultAfter(t0, sec) {
+    const r = await this.waitUntil(() => {
+      if (this.failed(t0)) return "fehler";
+      if ((this.p.changed.curPosition || 0) > t0 && near(parsePos(this.p.state.curPosition), Z_HOMED)) return "ok";
+      return null;
+    }, sec);
+    return [r, nowS() - t0];
+  }
+  async homeAxis(axis, sec) {
+    const t0 = nowS(); if (!this.p.send(`G28 ${axis}`)) return ["fehler", 0];
+    const r = await this.waitUntil(() => ((this.p.changed.err || 0) > t0 ? "fehler" :
+      ((this.p.changed.autohome || 0) > t0 && this.axes()[axis] === "1" ? "ok" : null)), sec);
+    return [r, nowS() - t0];
+  }
+  async g28(label) {
+    const t0 = nowS(); if (!this.p.send("G28")) return ["fehler", 0];
+    const [r, dt] = await this.homeResultAfter(t0, 150); const [d, b] = this.temps();
+    this.emit(r === "ok" ? "info" : "warn", `   ${label}: Referenzfahrt ${r} (${dt.toFixed(0)} s) bei Düse ${(d || 0).toFixed(0)} °C, Bett ${(b || 0).toFixed(0)} °C`);
+    return [r, dt];
+  }
+  async crtouchTest() {
+    this.emit("info", "===== CR-Touch-Selbsttest (keine Achsbewegung) ====="); if (!await this.checkPath()) return;
+    const ans = {};
+    const steps = [["BLTOUCH_DEBUG COMMAND=pin_down", 2, "down", "Ist der Stift des CR-Touch jetzt AUSGEFAHREN (ragt nach unten)?"],
+                   ["BLTOUCH_DEBUG COMMAND=pin_up", 2, "up", "Ist der Stift jetzt wieder EINGEFAHREN?"],
+                   ["BLTOUCH_DEBUG COMMAND=self_test", 8, "self", "Ist der Stift beim Selbsttest mehrmals aus- und eingefahren?\n(Nein, wenn die LED rot blinkt)"]];
+    for (const [cmd, w, key, q] of steps) {
+      if (key === "down") { this.p.send("BLTOUCH_DEBUG COMMAND=reset"); if (await this.wait(1)) return; }
+      this.p.send(cmd); if (await this.wait(w)) return;
+      ans[key] = await this.ask("CR-Touch-Selbsttest", q);
+    }
+    this.p.send("BLTOUCH_DEBUG COMMAND=reset");
+    let v;
+    if (ans.down && ans.up && ans.self) v = ["info", "Mechanik und Ansteuerung ok → als Nächstes Finger-Test (prüft die Signalleitung zurück)"];
+    else if (!ans.down && !ans.up) v = ["alarm", "Stift reagiert gar nicht → Ansteuerung kommt nicht an: Flachbandkabel, CR-Touch-Stecker am Düsenboard, sonst Sensor defekt"];
+    else if (ans.down && !ans.up) v = ["alarm", "Stift fährt aus, aber nicht ein → klemmt/verschmutzt oder Sensor defekt"];
+    else v = ["alarm", "Selbsttest gescheitert → CR-Touch defekt oder Versorgung instabil (Stecker prüfen)"];
+    this.emit(...v); this.saveResult("CR-Touch-Selbsttest", { zeit: stamp(), ...ans, ergebnis: v[1] });
+  }
+  async homingSteps() {
+    this.emit("info", "===== Referenzfahrt Schritt für Schritt ====="); if (!await this.checkPath()) return;
+    this.p.send("M84"); if (await this.wait(2)) return;
+    for (const [axis, sec] of [["X", 40], ["Y", 40], ["Z", 120]]) {
+      this.emit("info", `   G28 ${axis} …`);
+      let r, dt;
+      if (axis === "Z") { const t0 = nowS(); this.p.send("G28 Z"); [r, dt] = await this.homeResultAfter(t0, sec); }
+      else [r, dt] = await this.homeAxis(axis, sec);
+      const where = fmtPos(parsePos(this.p.state.curPosition));
+      if (r !== "ok") {
+        let hint = { X: "X-Endschalter/Kabel, Riemen, Hindernis links", Y: "Y-Endschalter/Kabel, Riemen, Hindernis vorne", Z: "CR-Touch: Selbsttest + Finger-Test machen" }[axis];
+        if (r === "timeout" && axis !== "Z") hint += " (oder der Drucker meldet 'autohome' nicht – Ergebnis am Drucker prüfen)";
+        this.emit("alarm", `   G28 ${axis}: ${r} nach ${dt.toFixed(0)} s bei ${where} → ${hint}`);
+        this.saveResult("Referenzfahrt", { zeit: stamp(), gescheitert: axis, ergebnis: r }); return;
+      }
+      this.emit("info", `   G28 ${axis}: ok in ${dt.toFixed(0)} s (${where})`);
+    }
+    this.emit("info", "   Alle Achsen referenziert – Referenzfahrt ist NICHT das Problem → Fehler liegt später (Kalibrierung/Z-Offset)");
+    this.saveResult("Referenzfahrt", { zeit: stamp(), gescheitert: null });
+  }
+  async fingerTest() {
+    this.emit("info", "===== Finger-Test: Löst das CR-Touch-Signal die Z-Referenz aus? ====="); if (!await this.checkPath()) return;
+    const xy = this.axes(); const t0 = nowS();
+    if (!this.p.send(xy.X === "1" && xy.Y === "1" ? "G28 Z" : "G28")) return;
+    const park = await this.waitUntil(() => ((this.p.changed.curPosition || 0) > t0 && near((parsePos(this.p.state.curPosition) || [0, 0]).slice(0, 2), [110, 83])) || null, 90);
+    if (park !== true) { this.emit("warn", `Kopf kam nicht an der Z-Parkposition X110 Y83 an (${park}) – erst 'Referenzfahrt einzeln' machen`); return; }
+    this.emit("alarm", "JETZT: Sobald Z nach unten fährt, den ausgefahrenen Stift von unten hochdrücken!");
+    if (Bridge) Bridge.vibrate();
+    const [r] = await this.homeResultAfter(t0, 90);
+    const pressed = await this.ask("Finger-Test", "Hast du den Stift hochgedrückt, während Z nach unten fuhr?");
+    let v;
+    if (r === "ok") v = ["info", "Z hat auf deinen Finger reagiert → Signalleitung und Elektronik ok. Ursache eher: Stift löst am Bett nicht aus (verbogen/verschmutzt, Halter locker, Bett zu tief) → als Nächstes Homing-Serie"];
+    else if (pressed) v = ["alarm", "Z hat NICHT reagiert, obwohl du gedrückt hast → Signal kommt nicht zurück: Flachbandkabel, CR-Touch-Stecker am Düsenboard oder Sensor defekt"];
+    else v = ["warn", "Ohne Drücken nicht aussagekräftig – Test wiederholen"];
+    this.emit(...v);
+    this.emit("warn", "Achtung: Die Z-Höhe ist jetzt vom Finger gesetzt und falsch – der nächste Druck macht ohnehin eine neue Referenzfahrt.");
+    this.saveResult("Finger-Test", { zeit: stamp(), ergebnis: r, gedrueckt: pressed, befund: v[1] });
+  }
+  async homingSeries(runs = 5) {
+    this.emit("info", `===== Homing-Serie: ${runs}x komplette Referenzfahrt =====`); if (!await this.checkPath()) return;
+    let ok = 0;
+    for (let i = 0; i < runs; i++) {
+      const t0 = nowS(); if (!this.p.send("G28")) return;
+      const [r, dt] = await this.homeResultAfter(t0, 150);
+      if (r === "abbruch") { this.emit("warn", "Homing-Serie abgebrochen"); return; }
+      if (r === "ok") ok++;
+      this.emit(r === "ok" ? "info" : "warn", `   Lauf ${i + 1}/${runs}: ${r} (${dt.toFixed(0)} s)`);
+      if (await this.wait(2)) return;
+    }
+    const v = ok === runs ? ["info", `${ok}/${runs} ok → Referenzfahrt stabil. Fehler beim Druckstart liegt danach (Kalibrierung/Z-Offset): Auto-Kalibrierung vor dem Druck testweise aus`]
+      : ok === 0 ? ["alarm", `0/${runs} ok → dauerhaft defekt: Selbsttest + Finger-Test zeigen, ob Sensor oder Kabel`]
+      : ["alarm", `${ok}/${runs} ok → SPORADISCH: typisch Wackelkontakt. Serie nochmal laufen lassen und dabei das Flachbandkabel am Druckkopf leicht bewegen`];
+    this.emit(...v); this.saveResult("Homing-Serie", { zeit: stamp(), ok, laeufe: runs });
+  }
+  async resetRetry() {
+    this.emit("info", "===== CR-Touch zurücksetzen + Referenzfahrt ====="); if (!await this.checkPath()) return;
+    this.p.send("BLTOUCH_DEBUG COMMAND=reset"); if (await this.wait(2)) return;
+    const [r] = await this.g28("Nach Reset");
+    if (r === "ok") this.emit("info", "Klappt nach Reset → der CR-Touch blieb im Fehlerzustand hängen. Umgehung: nach jedem Druck diesen Test statt aus/an + warten.");
+    else this.emit("warn", "Reset hilft nicht → eher Wärme/Wackelkontakt: Wärme-Test machen");
+    this.saveResult("Reset-Test", { zeit: stamp(), ergebnis: r });
+  }
+  async thermalTest({ heatMin = 15, nozzle = 220, bed = 60, everyMin = 4, maxMin = 120 } = {}) {
+    this.emit("info", `===== Wärme-Test: kalt testen, ${heatMin} min heizen, dann alle ${everyMin} min testen =====`);
+    if (!await this.checkPath()) return;
+    const [cold] = await this.g28("Kalt"); if (cold === "abbruch") return;
+    if (cold !== "ok") { this.emit("alarm", "Scheitert schon kalt → nicht temperaturabhängig: Selbsttest/Finger-Test/Homing-Serie"); this.saveResult("Wärme-Test", { zeit: stamp(), kalt: cold }); return; }
+    const result = { zeit: stamp(), kalt: "ok", heizen_min: heatMin, versuche: [] };
+    this.p.send(`M104 S${nozzle}`); this.p.send(`M140 S${bed}`);
+    this.emit("info", `   Heize ${heatMin} min (Düse ${nozzle} °C, Bett ${bed} °C, Kopf über der Bettmitte) …`);
+    const aborted = await this.wait(heatMin * 60);
+    this.p.send("M104 S0"); this.p.send("M140 S0");
+    if (aborted) { this.emit("warn", "Wärme-Test abgebrochen"); return; }
+    const tOff = nowS();
+    while (nowS() - tOff < maxMin * 60) {
+      const minute = (nowS() - tOff) / 60;
+      const [r] = await this.g28(`${minute.toFixed(0)} min nach Heizende`); if (r === "abbruch") return;
+      const [d, b] = this.temps(); result.versuche.push({ min: Math.round(minute), ergebnis: r, duese: d, bett: b });
+      if (r === "ok") break;
+      this.p.send("BLTOUCH_DEBUG COMMAND=reset", true);
+      if (await this.wait(everyMin * 60)) { this.emit("warn", "Wärme-Test abgebrochen"); return; }
+    }
+    const tr = result.versuche; let v;
+    if (tr.length && tr[0].ergebnis === "ok") v = ["info", "Klappt auch direkt nach dem Heizen → Wärme allein ist es nicht. Nach einem echten Druck 'CR-Touch zurücksetzen' testen."];
+    else if (tr.length && tr[tr.length - 1].ergebnis === "ok") {
+      const fail = tr[tr.length - 2] || tr[0], ok = tr[tr.length - 1];
+      result.grenze = { duese: Math.max(ok.duese || 0, 35), bett: ok.bett, minuten: ok.min };
+      v = ["alarm", `TEMPERATURABHÄNGIG bestätigt: warm gescheitert (Düse ${(fail.duese || 0).toFixed(0)} °C, Bett ${(fail.bett || 0).toFixed(0)} °C), nach ${ok.min} min wieder ok (Düse ${(ok.duese || 0).toFixed(0)} °C, Bett ${(ok.bett || 0).toFixed(0)} °C). 'Druckbereit' wird jetzt angezeigt. Ursache: Stecker/Kabel am Druckkopf öffnet bei Wärme oder CR-Touch verträgt Wärme nicht.`];
+    } else v = ["alarm", `Nach ${maxMin} min immer noch Fehler → Homing-Serie machen`];
+    this.emit(...v); result.befund = v[1]; this.saveResult("Wärme-Test", result);
+  }
+  async cooldown() {
+    const lim = warmLimit(), target = lim ? lim.duese : 40;
+    this.emit("info", `===== Schnell abkühlen bis Düse ≤ ${target.toFixed(0)} °C${lim ? "" : " (Standardwert – Wärme-Test liefert den echten)"} =====`);
+    if (!await this.checkPath()) return;
+    ["M104 S0", "M140 S0", "M106 S255"].forEach(c => this.p.send(c));
+    const t0 = nowS();
+    const r = await this.waitUntil(() => (this.temps()[0] ?? 999) <= target || null, 3 * 3600);
+    this.p.send("M107");
+    if (r === true) { const [d, b] = this.temps(); this.emit("alarm", `Druckbereit: Düse ${d.toFixed(0)} °C, Bett ${(b || 0).toFixed(0)} °C nach ${((nowS() - t0) / 60).toFixed(0)} min`); }
+  }
+  async heatTest(which) {
+    const [key, cmd, target, timeout] = which === "duese" ? ["nozzleTemp", "M104", 200, 300] : ["bedTemp0", "M140", 60, 600];
+    const name = which === "duese" ? "Düse" : "Bett";
+    const start = num(this.p.state[key]);
+    if (start === null) { this.emit("warn", "Noch keine Temperaturdaten – erst verbinden"); return; }
+    if (start > target - 20) { this.emit("warn", `${name} ist noch ${start.toFixed(0)} °C warm – erst abkühlen lassen`); return; }
+    this.emit("info", `===== Heiztest ${name}: ${start.toFixed(0)} → ${target} °C =====`);
+    const t0 = nowS(); if (!this.p.send(`${cmd} S${target}`)) return;
+    const samples = []; let tReach = null;
+    try {
+      while (nowS() - t0 < timeout) {
+        if (await this.wait(0.5)) { this.emit("warn", "Heiztest abgebrochen"); return; }
+        const cur = num(this.p.state[key]); if (cur !== null) samples.push([nowS(), cur]);
+        if (cur !== null && cur >= target - 2) { tReach = nowS() - t0; break; }
+      }
+      if (tReach !== null) {
+        this.emit("info", `   Ziel nach ${tReach.toFixed(0)} s erreicht – halte 60 s …`);
+        const end = nowS() + 60;
+        while (nowS() < end) { if (await this.wait(0.5)) { this.emit("warn", "Heiztest abgebrochen"); return; } samples.push([nowS(), num(this.p.state[key])]); }
+      }
+    } finally { this.p.send(`${cmd} S0`); }
+    const r = { zeit: stamp(), start, ziel: target };
+    if (tReach === null) { r.erreicht = false; this.emit("alarm", `   Ziel in ${timeout} s nicht erreicht – Heizung defekt/schwach`); }
+    else {
+      const hold = samples.filter(s => s[0] >= t0 + tReach).map(s => s[1]).filter(x => x !== null);
+      const over = Math.max(...hold) - target, sd = hold.length > 1 ? pstdev(hold) : 0;
+      Object.assign(r, { erreicht: true, sekunden: Math.round(tReach), ueberschwingen: +over.toFixed(1), sigma: +sd.toFixed(2) });
+      this.emit("info", `   Aufheizzeit ${r.sekunden} s`);
+      this.emit(over > 8 ? "warn" : "info", `   Überschwingen ${over >= 0 ? "+" : ""}${over.toFixed(1)} °C${over > 8 ? " – PID-Tuning empfohlen" : " – ok"}`);
+      this.emit(sd > 1 ? "warn" : "info", `   Stabilität σ ${sd.toFixed(2)} °C${sd > 1 ? " – unruhig: PID oder Thermistor-Kontakt" : " – ok"}`);
+    }
+    const prev = this.saveResult(`Heiztest ${name}`, r);
+    if (prev && prev.erreicht && r.erreicht && Math.abs(prev.start - r.start) < 8) {
+      const msg = `Vergleich mit ${prev.zeit}: ${prev.sekunden} s → ${r.sekunden} s`;
+      this.emit(r.sekunden / Math.max(prev.sekunden, 1) > 1.25 ? "warn" : "info", "   " + msg + (r.sekunden / Math.max(prev.sekunden, 1) > 1.25 ? " – deutlich langsamer! Heizung/Stecker/Netzteil prüfen" : ""));
+    }
+  }
+  emergencyStop() {
+    this.abort = true; this.p.send("M112");
+    this.emit("alarm", "NOT-HALT gesendet. Wirkt nur, wenn der Drucker den Befehl annimmt – sicher ist der Netzschalter. Danach Drucker neu starten.");
+  }
+  heatersOff() { this.abort = true; this.p.send("M104 S0", true); this.p.send("M140 S0", true); }
+}
+
+// ---------------------------------------------------------------------------
+// Oberfläche
+// ---------------------------------------------------------------------------
+const UI = {
+  printer: null, diag: null, running: null, logLines: [], lastNotify: 0, statusQueued: false,
+  init() {
+    $("ip").value = load("cfg", {}).ip || "";
+    $("ver").textContent = APP_VERSION;
+    $("connect").onclick = () => this.toggle();
+    document.querySelectorAll("nav button").forEach(b => b.onclick = () => this.showTab(b.dataset.tab));
+    $("abort").onclick = () => this.abortTest();
+    $("estop").onclick = () => this.printer && (this.diag || new Diag(this.printer, this.emit, this.ask)).emergencyStop();
+    $("checkUpdate").onclick = () => checkUpdate(true);
+    $("copyLog").onclick = () => this.copyLog();
+    $("clearData").onclick = async () => {
+      if (await this.ask("Daten löschen", "Statistik, Fehler-Analysen und Diagnose-Ergebnisse löschen?")) { ["stats", "snaps", "diag"].forEach(k => localStorage.removeItem(k)); this.renderMore(); }
+    };
+    this.buildTests(); this.renderStatus({}); this.renderMore();
+    setInterval(() => this.tick(), 1000);
+    this.emit("info", `Ender 3 V3 KE Monitor ${APP_VERSION} – IP eingeben und verbinden`);
+    checkUpdate(false);
+    window.addEventListener("resize", () => this.drawChart());
+  },
+  emit: (level, payload) => UI.onEvent(level, payload),
+  onEvent(level, p) {
+    if (level === "status") { if (!this.statusQueued) { this.statusQueued = true; requestAnimationFrame(() => { this.statusQueued = false; this.renderStatus(this.printer ? this.printer.state : {}); }); } return; }
+    const line = `${hms()}  ${p}`;
+    this.logLines.push(`${line}  [${level}]`); if (this.logLines.length > 3000) this.logLines.shift();
+    if ((level === "alarm" || level === "error") && Date.now() - this.lastNotify > 30000) {
+      this.lastNotify = Date.now();
+      if (Bridge) { Bridge.notify(level === "error" ? "Druckerfehler" : "Achtung", String(p)); Bridge.vibrate(); }
+    }
+    if ($("onlyProblems").checked && (level === "info" || level === "dim")) return;
+    const log = $("log"), div = document.createElement("div");
+    div.className = "l-" + level; div.textContent = line;
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
+    log.appendChild(div); while (log.childNodes.length > 600) log.removeChild(log.firstChild);
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  },
+  ask(title, text) {
+    return new Promise(resolve => {
+      $("mTitle").textContent = title; $("mText").textContent = text; $("modal").style.display = "flex";
+      const done = v => { $("modal").style.display = "none"; resolve(v); };
+      $("mYes").onclick = () => done(true); $("mNo").onclick = () => done(false);
+    });
+  },
+  showTab(name) {
+    document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + name));
+    document.querySelectorAll("nav button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+    if (name === "more") this.renderMore();
+    if (name === "live") this.drawChart();
+  },
+  toggle() {
+    if (this.printer) {
+      this.abortTest(); this.printer.stop(); this.printer = this.diag = null;
+      $("connect").textContent = "Verbinden"; this.setDot("getrennt", ""); this.emit("info", "Getrennt");
+      if (Bridge) Bridge.keepScreenOn(false); return;
+    }
+    const ip = $("ip").value.trim(); if (!ip) return;
+    save("cfg", { ...load("cfg", {}), ip });
+    this.printer = new Printer(ip, this.emit); this.diag = new Diag(this.printer, this.emit, (t, x) => this.ask(t, x));
+    this.printer.connect(); $("connect").textContent = "Trennen"; this.emit("info", `Verbinde mit ${ip} …`);
+    if (Bridge) Bridge.keepScreenOn(true);
+  },
+  setDot(text, cls) { const d = $("dot"); d.textContent = "● " + text; d.className = cls; },
+  tick() {
+    const p = this.printer;
+    if (p) {
+      const live = p.connected && !p.inGap; this.setDot(live ? "verbunden" : "keine Daten", live ? "on" : "off");
+      if ($("tab-values").classList.contains("active")) this.renderValues();
+    }
+    if ($("tab-live").classList.contains("active")) this.drawChart();
+  },
+  renderStatus(s) {
+    const t = (a, b) => { const c = num(s[a]); return c === null ? "–" : `${c.toFixed(1)} / ${(num(s[b]) || 0).toFixed(0)} °C`; };
+    const err = s.err && typeof s.err === "object" ? (s.err.key || s.err.errcode) : 0;
+    const left = num(s.printLeftTime), lim = warmLimit(), d = num(s.nozzleTemp);
+    const ready = !lim || d === null ? ["? (Wärme-Test)", ""] : d <= lim.duese ? ["ja", "ok"] : [`nein (${d.toFixed(0)} > ${lim.duese.toFixed(0)} °C)`, "bad"];
+    const cards = [["Zustand", stateText(s.state)], ["Fehlercode", err || "keiner", err ? "bad" : ""],
+      ["Düse", t("nozzleTemp", "targetNozzleTemp")], ["Bett", t("bedTemp0", "targetBedTemp0")],
+      ["Position", fmtPos(parsePos(s.curPosition))], ["Referenziert", homeText(s.autohome)],
+      ["Druckbereit", ready[0], ready[1]], ["Fortschritt", s.printProgress !== undefined ? `${s.printProgress} %` : "–"],
+      ["Restzeit", left ? `${Math.floor(left / 3600)} h ${Math.floor(left % 3600 / 60)} min` : "–"],
+      ["Datei", String(s.printFileName || "–").split("/").pop()],
+      ["Daten/min", this.printer ? this.printer.dataRate() : "–"], ["Bauteillüfter", s.modelFanPct !== undefined ? `${s.modelFanPct} %` : "–"]];
+    $("status").innerHTML = "";
+    for (const [k, v, cls] of cards) {
+      const c = document.createElement("div"); c.className = "card";
+      c.innerHTML = `<div class="k"></div><div class="v ${cls || ""}"></div>`;
+      c.firstChild.textContent = k; c.lastChild.textContent = v; $("status").appendChild(c);
+    }
+  },
+  drawChart() {
+    const cv = $("chart"), dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+    if (!w) return;
+    cv.width = w * dpr; cv.height = h * dpr; const c = cv.getContext("2d"); c.scale(dpr, dpr); c.clearRect(0, 0, w, h);
+    const now = nowS(), span = 600, pts = this.printer ? this.printer.history.filter(x => now - x[0] <= span) : [];
+    c.font = "11px system-ui"; c.fillStyle = "#98a1a9";
+    if (pts.length < 2) { c.textAlign = "center"; c.fillText("Temperaturverlauf erscheint nach dem Verbinden", w / 2, h / 2); return; }
+    const vals = pts.flatMap(x => x.slice(1, 5)).filter(v => v !== null), ymax = Math.max(60, Math.max(...vals) + 15);
+    const L = 34, R = 8, T = 8, B = 18, X = t => L + (w - L - R) * (1 - (now - t) / span), Y = v => h - B - (h - T - B) * v / ymax;
+    c.textAlign = "right"; c.strokeStyle = "#eef0f2"; c.lineWidth = 1;
+    for (let v = 0; v <= ymax; v += ymax > 150 ? 50 : 20) { c.beginPath(); c.moveTo(L, Y(v)); c.lineTo(w - R, Y(v)); c.stroke(); c.fillText(v + "°", L - 4, Y(v) + 4); }
+    c.textAlign = "center"; for (let m = 0; m <= 10; m += 5) c.fillText(m ? `-${m} min` : "jetzt", Math.min(X(now - m * 60), w - 16), h - 4);
+    for (const [idx, color, dash] of [[1, "#d9480f", false], [2, "#d9480f", true], [3, "#1c7ed6", false], [4, "#1c7ed6", true]]) {
+      c.beginPath(); c.setLineDash(dash ? [4, 3] : []); c.strokeStyle = color; c.lineWidth = dash ? 1 : 2; let started = false;
+      for (const x of pts) { if (x[idx] === null) continue; const px = X(x[0]), py = Y(x[idx]); started ? c.lineTo(px, py) : c.moveTo(px, py); started = true; }
+      c.stroke();
+    }
+    c.setLineDash([]); const last = pts[pts.length - 1]; c.textAlign = "left"; c.font = "bold 12px system-ui";
+    c.fillStyle = "#d9480f"; c.fillText(`Düse ${(last[1] || 0).toFixed(1)} °C`, L + 6, T + 12);
+    c.fillStyle = "#1c7ed6"; c.fillText(`Bett ${(last[3] || 0).toFixed(1)} °C`, L + 120, T + 12);
+  },
+  renderValues() {
+    const p = this.printer, now = nowS(), tb = $("values"); tb.innerHTML = "";
+    for (const k of Object.keys(p.state).sort()) {
+      const v = p.state[k], tr = document.createElement("tr");
+      if (p.changed[k] && now - p.changed[k] <= 5) tr.className = "new";
+      tr.innerHTML = "<td></td><td></td>"; tr.firstChild.textContent = k;
+      tr.lastChild.textContent = typeof v === "object" ? JSON.stringify(v) : String(v); tb.appendChild(tr);
+    }
+  },
+  buildTests() {
+    const moves = "Der Kopf fährt! Bett frei räumen, Hand in der Nähe des Netzschalters.";
+    const groups = [
+      ["Fehler nur nach einem Druck (warm)", [
+        ["A", "CR-Touch zurücksetzen", "Reset + Referenzfahrt – direkt nach einem Druck. Klappt das, ersetzt es Aus/An + Warten.", d => d.resetRetry(), "Der Kopf fährt! Bett frei räumen."],
+        ["B", "Wärme-Test (1–2 h)", "Kalt testen, 15 min heizen, dann alle 4 min testen bis es wieder geht – findet die Temperatur für 'Druckbereit'.", d => d.thermalTest(), "Kopf fährt, Düse 220 °C, Bett 60 °C. Nicht unbeaufsichtigt lassen, App offen lassen."],
+        ["C", "Schnell abkühlen", "Heizung aus, Lüfter voll, Meldung sobald druckbereit.", d => d.cooldown(), "Heizungen gehen aus, Bauteillüfter 100 %."]]],
+      ["Referenzfahrt / CR-Touch (Fehler 2194)", [
+        ["1", "CR-Touch-Selbsttest", "Stift aus/ein + Selbsttest, du bestätigst was du siehst – keine Achsbewegung.", d => d.crtouchTest(), "Achte auf den Stift unter dem Druckkopf."],
+        ["2", "Referenzfahrt einzeln", "Motoren aus, dann G28 X, Y, Z einzeln – zeigt welche Achse scheitert.", d => d.homingSteps(), moves],
+        ["3", "Finger-Test", "Z-Referenz starten, du drückst den Stift von Hand hoch – prüft die Signalleitung.", d => d.fingerTest(), moves + "\n\nSobald 'JETZT' kommt (Handy vibriert) und Z nach unten fährt: Stift von unten hochdrücken – bevor die Düse das Bett erreicht."],
+        ["4", "Homing-Serie (5x)", "Dauerhaft oder sporadisch? 5 komplette Referenzfahrten.", d => d.homingSeries(5), moves]]],
+      ["Heizung", [
+        ["D", "Heiztest Düse", "200 °C: Aufheizzeit, Überschwingen, Stabilität, Vergleich.", d => d.heatTest("duese"), "Die Düse wird 200 °C heiß."],
+        ["E", "Heiztest Bett", "60 °C: findet schwaches Heizbett oder Kabelbruch.", d => d.heatTest("bett"), "Das Bett wird 60 °C heiß."]]],
+    ];
+    const box = $("tests");
+    for (const [title, tests] of groups) {
+      const h = document.createElement("h3"); h.textContent = title; box.appendChild(h);
+      for (const [nr, name, desc, fn, warn] of tests) {
+        const el = document.createElement("div"); el.className = "test";
+        el.innerHTML = `<button></button><div><b></b><p></p></div>`;
+        el.querySelector("button").textContent = nr; el.querySelector("b").textContent = name; el.querySelector("p").textContent = desc;
+        el.querySelector("button").onclick = () => this.runTest(name, fn, warn);
+        box.appendChild(el);
+      }
+    }
+  },
+  async runTest(name, fn, warn) {
+    if (!this.printer) return this.emit("warn", "Erst verbinden");
+    if (this.running) return this.emit("warn", "Es läuft schon ein Test");
+    if (this.printer.state.state === 1) return this.emit("warn", "Der Drucker meldet einen laufenden Druck – Tests erst danach");
+    if (!await this.ask(name, `${name} starten?\n\n${warn}`)) return;
+    this.showTab("live"); this.diag.abort = false; this.running = name;
+    try { await fn(this.diag); } catch (e) { this.emit("error", `Test-Fehler: ${e.message}`); }
+    finally { this.running = null; this.renderMore(); }
+  },
+  abortTest() { if (this.diag && this.running) { this.diag.heatersOff(); this.emit("warn", "Test abgebrochen – Heizung aus"); } },
+  renderMore() {
+    const fill = (id, items) => {
+      const el = $(id); el.innerHTML = "";
+      if (!items.length) { el.innerHTML = '<div class="card">noch keine</div>'; return; }
+      for (const t of items) { const c = document.createElement("div"); c.className = "card"; c.textContent = t; el.appendChild(c); }
+    };
+    fill("stats", Object.entries(load("stats", {})).sort((a, b) => b[1].length - a[1].length)
+      .map(([c, v]) => `${v.length}x ${explainCode(c)[0]}\nzuletzt ${v[v.length - 1]}`));
+    fill("snaps", load("snaps", []).slice().reverse().map(s => `${s.zeit}\n${s.text.join("\n")}`));
+    fill("diagres", Object.entries(load("diag", {})).map(([k, runs]) => {
+      const r = runs[runs.length - 1]; return `${k} (${runs.length} Läufe) – ${r.zeit}\n${r.befund || r.ergebnis || JSON.stringify(r)}`;
+    }));
+  },
+  copyLog() {
+    const text = this.logLines.join("\n");
+    if (Bridge) Bridge.share(text);
+    else if (navigator.clipboard) navigator.clipboard.writeText(text);
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Selbst-Update über GitHub Releases
+// ---------------------------------------------------------------------------
+function versionTuple(v) { const p = (String(v).match(/\d+/g) || []).slice(0, 3).map(Number); while (p.length < 3) p.push(0); return p; }
+function newer(a, b) { const x = versionTuple(a), y = versionTuple(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; }
+async function checkUpdate(manual) {
+  const st = $("updState");
+  try {
+    const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: "application/vnd.github+json" } });
+    if (!r.ok) throw new Error(`GitHub antwortet ${r.status}`);
+    const rel = await r.json(), version = String(rel.tag_name || "").replace(/^v/, "");
+    const apk = (rel.assets || []).find(a => a.name.endsWith(".apk"));
+    if (APP_VERSION === "dev" || !newer(version, APP_VERSION)) { if (manual) st.textContent = `Neueste Version installiert (${APP_VERSION}, GitHub: ${version}).`; return; }
+    const b = $("banner"); b.style.display = "block"; b.innerHTML = "";
+    const txt = document.createElement("div"); txt.textContent = `Update ${version} verfügbar (installiert: ${APP_VERSION}).`;
+    const btn = document.createElement("button"); btn.textContent = "Jetzt installieren"; btn.style.marginTop = "8px";
+    btn.onclick = () => {
+      if (!apk) { txt.textContent = "Im Release fehlt die APK."; return; }
+      btn.disabled = true; txt.textContent = "Lade Update …"; Bridge.installUpdate(apk.browser_download_url);
+    };
+    b.append(txt, btn); st.textContent = `Update ${version} verfügbar.`;
+  } catch (e) { if (manual) st.textContent = `Update-Prüfung fehlgeschlagen: ${e.message}`; }
+}
+// Rückmeldungen aus MainActivity
+window.onUpdateProgress = pct => { const b = $("banner"); if (b.firstChild) b.firstChild.textContent = `Lade Update … ${pct} %`; };
+window.onUpdateError = msg => { const b = $("banner"); if (b.firstChild) b.firstChild.textContent = `Update fehlgeschlagen: ${msg}`; const btn = b.querySelector("button"); if (btn) btn.disabled = false; };
+
+window.KE = { Printer, Diag, Detector, UI, parsePos, phaseOf, homeText, newer, warmLimit };   // für Tests
+document.addEventListener("DOMContentLoaded", () => UI.init());

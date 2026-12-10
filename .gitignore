@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+logs/
+einstellungen.json
+drucker_ip.txt
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+.idea/
