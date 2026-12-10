@@ -33,6 +33,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Locale;
 
 /** Hülle um die Web-Oberfläche (assets/index.html) plus Funktionen, die nur nativ gehen. */
 public class MainActivity extends Activity {
@@ -189,7 +190,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void installUpdate(String url) {
-            if (!url.startsWith("https://github.com/nphjfvp/ender3ke-monitor/releases/download/")) {  // nur eigene Releases
+            if (!url.toLowerCase(Locale.ROOT).startsWith("https://github.com/nphjfvp/ender3ke-monitor/releases/download/")) {  // nur eigene Releases (GitHub schreibt den Repo-Namen groß)
                 js("onUpdateError('Ungültige Download-Adresse')");
                 return;
             }
