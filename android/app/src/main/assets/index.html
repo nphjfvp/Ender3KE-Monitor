@@ -29,7 +29,7 @@
   #log { margin-top:8px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:6px 8px; font:12px/1.45 ui-monospace, Menlo, Consolas, monospace; max-height:46vh; overflow:auto; }
   #log div { padding:1px 0; white-space:pre-wrap; word-break:break-word; }
   .l-error, .l-alarm { color:var(--bad); font-weight:700; } .l-alarm { background:#fff0f0; }
-  .l-warn { color:var(--warn); } .l-dim { color:#98a1a9; }
+  .l-warn { color:var(--warn); } .l-dim { color:#98a1a9; } .l-push { color:var(--ok); font-weight:700; }
   .row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:8px 0 4px; }
   h3 { font-size:14px; margin:14px 2px 6px; color:var(--mute); text-transform:uppercase; letter-spacing:.04em; }
   .test { display:flex; gap:10px; align-items:flex-start; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; }
@@ -66,6 +66,8 @@
   </section>
 
   <section class="tab" id="tab-diag">
+    <label class="chk card"><input type="checkbox" id="autoHeal"> Bei Fehler 2194 Selbstheilung automatisch starten
+      (Kopf fährt und kühlt ohne Rückfrage, Push mit Ergebnis)</label>
     <div id="tests"></div>
     <div class="row">
       <button class="sec" id="abort">Test abbrechen (Heizung aus)</button>
@@ -74,6 +76,19 @@
     <p class="note">Tests nur ohne laufenden Druck. Jeder Test prüft zuerst, ob Befehle über WLAN ankommen.
       Die App muss während eines Tests geöffnet bleiben (Bildschirm bleibt an).
       Bei 2194 gibt es bewusst keinen „trotzdem drucken“-Knopf: ohne Z-Referenz kennt der Drucker die Betthöhe nicht.</p>
+  </section>
+
+  <section class="tab" id="tab-fil">
+    <h3>Filament</h3>
+    <div class="test"><button id="unload">⇡</button><div><b>Entladen</b><p>Heizt auf 220 °C und zieht das Filament zurück – Meldung, sobald es raus kann.</p></div></div>
+    <div class="test"><button id="load">⇣</button><div><b>Laden</b><p>Neues Filament bis zum Extruder einstecken, dann hier: heizt und fördert 150 mm.</p></div></div>
+    <h3>Während des Drucks</h3>
+    <div class="row"><button class="sec" id="m600">Wechsel jetzt (M600)</button><button class="sec" id="pause">Pause</button><button id="resume">Weiter</button></div>
+    <h3>Mehrfarbig nach Schichtplan</h3>
+    <div class="card">
+      <div class="row"><input id="layers" inputmode="numeric" placeholder="z. B. 12, 30" style="flex:1;font-size:16px;padding:8px 10px;border:1px solid var(--line);border-radius:8px"><button id="setLayers">Übernehmen</button></div>
+      <p class="k">Bei Beginn dieser Schichten pausiert der Drucker zum Wechsel (M600) und das Handy meldet sich. Filament wechseln, dann „Weiter“.</p>
+    </div>
   </section>
 
   <section class="tab" id="tab-values">
@@ -100,6 +115,7 @@
 <nav>
   <button data-tab="live" class="active">Live</button>
   <button data-tab="diag">Diagnose</button>
+  <button data-tab="fil">Filament</button>
   <button data-tab="values">Werte</button>
   <button data-tab="more">Mehr</button>
 </nav>

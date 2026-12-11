@@ -40,7 +40,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import websocket  # pip install websocket-client
 
-VERSION = "2.5"  # erhöhen + auf main pushen = neues Release (siehe README)
+VERSION = "2.6"  # erhöhen + auf main pushen = neues Release (siehe README)
 REPO = "nphjfvp/ender3ke-monitor"
 LOGDIR = Path("logs")
 CONFIG = Path("einstellungen.json")
@@ -345,6 +345,9 @@ class Printer:
         self.positions = deque(maxlen=600)  # (zeit, (x, y, z))
         self.attempt_start = None
         self.err_state = None
+        self.error_hook = None      # App: Selbstheilung automatisch starten
+        self.layer_plan = []        # Schichten, bei denen M600 (Filamentwechsel) kommt
+        self.layer_done = set()
         self.lock = threading.Lock()
 
     # ---------- Creality-WebSocket (Port 9999) ----------
@@ -455,7 +458,23 @@ class Printer:
             found = self.detector.feed(t, data, self.state)
         for level, text in found:
             self.emit(level, text)
+        self.watch_print(data, old_state)
         self.emit("status", dict(self.state))
+
+    def watch_print(self, data, old_state):
+        """Schichtplan für Filamentwechsel und Filamentsensor während des Drucks."""
+        layer = data.get("layer")
+        if isinstance(layer, int) and self.state.get("state") == 1:
+            for target in self.layer_plan:
+                if layer >= target and target not in self.layer_done:
+                    self.layer_done.add(target)
+                    self.send_gcode("M600")
+                    self.emit("push", f"Schicht {target}: Filamentwechsel – Drucker pausiert. Filament wechseln, "
+                                      "dann 'Weiter' drücken.")
+        for k in ("materialStatus", "materialDetect"):
+            if k in data and k in self.changed and self.changed[k] >= self.last_msg and old_state == 1:
+                self.emit("alarm", f"Filamentsensor meldet {k} = {data[k]} – Filament leer oder gerissen? "
+                                   "Im Tab 'Filament' wechseln, dann 'Weiter'.")
 
     def data_rate(self):
         t = time.time()
@@ -506,6 +525,8 @@ class Printer:
                          "positionen": [(round(t, 1), p) for t, p in self.positions if now - t <= 600],
                          "anomalien_vorher": self.detector.anomalies[-10:]})
         self.emit("info", f"   Schnappschuss: {snap.resolve()}")
+        if self.error_hook and not at_connect:
+            self.error_hook(code)
 
     def failure_analysis(self, now, at_connect):
         """Was hat der Drucker vor dem Fehler gemacht? Liefert Text + Kennwerte für den Vergleich."""
@@ -1040,6 +1061,126 @@ class Diagnostics:
             d, b = self.temps()
             self.emit("alarm", f"Druckbereit: Düse {d:.0f} °C, Bett {b or 0:.0f} °C nach {(time.time() - t0) / 60:.0f} min")
 
+    # ---------- Selbstcheck & Selbstheilung (laufen allein, ohne Rückfragen) ----------
+    def heal_2194(self, source):
+        """Heil-Leiter für 2194: Reset -> kalt werden lassen -> Motoren aus + warten. Prüft nach jeder Stufe."""
+        self.emit("info", f"===== Selbstheilung 2194 ({source}) =====")
+        if not self.check_path():
+            return "kein Befehlsweg"
+        lim = (warm_limit() or {}).get("duese", 35)
+        stages = [("Reset", None), ("Abkühlen", lim), ("Motoren aus + 5 min", 300)]
+        steps, cooled = [], False
+        for i, (name, arg) in enumerate(stages, 1):
+            if name == "Abkühlen":
+                d = self.temps()[0]
+                if d is not None and d > arg:
+                    cooled = True
+                    self.emit("info", f"   Stufe {i}/3: abkühlen bis Düse ≤ {arg:.0f} °C (Lüfter voll) …")
+                    for cmd in ("M104 S0", "M140 S0", "M106 S255"):
+                        self.p.send_gcode(cmd, quiet=True)
+                    r = self.wait_until(lambda: (self.temps()[0] or 999) <= arg or None, 3600)
+                    self.p.send_gcode("M107", quiet=True)
+                    if r == "abbruch":
+                        return "abgebrochen"
+                else:
+                    self.emit("info", f"   Stufe {i}/3: Kopf ist schon kalt ({d or 0:.0f} °C) – Test kalt")
+            elif name.startswith("Motoren"):
+                self.emit("info", f"   Stufe {i}/3: Motoren aus, {arg // 60} min Pause …")
+                self.p.send_gcode("M84", quiet=True)
+                if self.wait(arg):
+                    return "abgebrochen"
+            self.p.send_gcode("BLTOUCH_DEBUG COMMAND=reset", quiet=True)
+            if self.wait(2):
+                return "abgebrochen"
+            res, _ = self.g28_once(f"Stufe {i}/3 ({name})")
+            d, b = self.temps()
+            steps.append({"stufe": name, "ergebnis": res, "duese": d, "bett": b})
+            if res == "abbruch":
+                return "abgebrochen"
+            if res == "ok":
+                meaning = {"Reset": "der CR-Touch hing im Fehlerzustand",
+                           "Abkühlen": "der Fehler hängt an der Wärme" if cooled else
+                                       "zweiter Versuch klappte – sporadisch, eher Wackelkontakt",
+                           "Motoren aus + 5 min": "ein Zustand im Drucker hing, Wärme war es nicht"}[name]
+                result = f"geheilt durch '{name}' – {meaning}"
+                self.emit("push", f"Wieder druckbereit ({result}).")
+                break
+        else:
+            result = "nicht heilbar per Software – Hardware: CR-Touch-Stecker/Flachbandkabel prüfen, Finger-Test machen"
+            self.emit("alarm", f"Selbstheilung gescheitert: {result}")
+        self.save("Selbstheilung", {"zeit": now_str(), "anlass": source, "stufen": steps, "ergebnis": result})
+        return result
+
+    def self_check(self):
+        """Prüft alles, was ohne Hilfe geht: Befehlsweg, Fühler, Heizungen kurz, CR-Touch, Referenzfahrt."""
+        self.emit("info", "===== Selbstcheck (läuft allein, ca. 3–5 min) =====")
+        report = {"zeit": now_str()}
+        if not self.check_path():
+            return self.save("Selbstcheck", {**report, "befehlsweg": False})
+        report["befehlsweg"] = True
+        d, b = self.temps()
+        if d is not None and b is not None and d < 40 and b < 40:
+            ok = abs(d - b) < 6
+            report["fuehler"] = ok
+            self.emit("info" if ok else "warn", f"   Temperaturfühler in Ruhe: Düse {d:.1f} °C, Bett {b:.1f} °C – "
+                      + ("plausibel" if ok else "weichen stark ab → Fühler/Kabel des abweichenden Heizers prüfen"))
+        for key, cmd, target, name, seconds, min_rise in (("nozzleTemp", "M104", 80, "Düse", 60, 15),
+                                                          ("bedTemp0", "M140", 40, "Bett", 90, 3)):
+            start = num(self.p.state.get(key))
+            if start is None or start > target - 10:
+                self.emit("info", f"   Heizung {name}: übersprungen (schon {start or 0:.0f} °C warm)")
+                continue
+            self.p.send_gcode(f"{cmd} S{target}", quiet=True)
+            aborted = self.wait(seconds)
+            self.p.send_gcode(f"{cmd} S0", quiet=True)
+            if aborted:
+                return self.emit("warn", "Selbstcheck abgebrochen")
+            rise = (num(self.p.state.get(key)) or start) - start
+            ok = rise >= min_rise
+            report[f"heizung_{name}"] = round(rise, 1)
+            report[f"heizung_{name}_ok"] = ok
+            self.emit("info" if ok else "alarm", f"   Heizung {name}: +{rise:.1f} °C in {seconds} s – "
+                      + ("ok" if ok else "zu wenig → Heizelement, Stecker oder MOSFET prüfen"))
+        self.p.send_gcode("BLTOUCH_DEBUG COMMAND=reset", quiet=True)
+        if self.wait(2):
+            return
+        res, _ = self.g28_once("Referenzfahrt")
+        report["referenz"] = res
+        if res == "abbruch":
+            return
+        if res != "ok":
+            report["heilung"] = self.heal_2194("Selbstcheck")
+        bad = [k for k, v in report.items() if v is False or (k == "referenz" and v != "ok")]
+        self.emit("push", "Selbstcheck fertig: " + ("alles ok" if not bad and res == "ok" else
+                                                     f"Probleme bei {', '.join(bad) or 'Referenzfahrt'}"
+                                                     + (f" – {report['heilung']}" if "heilung" in report else "")))
+        self.save("Selbstcheck", report)
+
+    # ---------- Filament (Creality-Makros des KE) ----------
+    def filament(self, action):
+        """Entladen/Laden über QUIT_MATERIAL/LOAD_MATERIAL (heizen auf 220 °C und fördern)."""
+        macro, wait_s, done = {"entladen": ("QUIT_MATERIAL", 30, "Filament ist zurückgezogen – jetzt herausziehen."),
+                               "laden": ("LOAD_MATERIAL", 60, "Geladen – kommt sauber Material aus der Düse? "
+                                                              "Sonst 'Laden' noch einmal.")}[action]
+        self.emit("info", f"===== Filament {action} =====")
+        if not self.check_path():
+            return
+        t0 = time.time()
+        self.p.send_gcode(macro)
+        r = self.wait_until(lambda: (self.p.changed.get("targetNozzleTemp", 0) > t0
+                                     and (num(self.p.state.get("targetNozzleTemp")) or 0) >= 200) or None, 15)
+        if r is not True:
+            return self.emit("alarm", f"Drucker reagiert nicht auf {macro} (Düse wird nicht geheizt) – über das "
+                                      "Druckerdisplay wechseln")
+        self.emit("info", "   Düse heizt …")
+        r = self.wait_until(lambda: (num(self.p.state.get("nozzleTemp")) or 0) >= 215 or None, 300)
+        if r is not True:
+            return self.emit("warn", f"Filament {action}: Düse wurde nicht heiß ({r})")
+        if self.wait(wait_s):
+            return
+        self.p.send_gcode("M104 S0", quiet=True)
+        self.emit("push", done)
+
     def emergency_stop(self):
         self.abort.set()
         self.p.send_gcode("M112")
@@ -1198,6 +1339,7 @@ class App:
         paned.add(nb, weight=3)
         self.build_live(nb)
         self.build_diag(nb)
+        self.build_filament(nb)
         self.build_values(nb)
         self.build_analysis(nb)
 
@@ -1209,6 +1351,7 @@ class App:
                               ("warn", "#b36b00", False), ("dim", "#888888", False)):
             self.log.tag_config(tag, foreground=fg, font=("Consolas", 9, "bold") if bold else None)
         self.log.tag_config("alarm", background="#ffe3e3")
+        self.log.tag_config("push", foreground="#2b8a3e", font=("Consolas", 9, "bold"))
         cmdbar = ttk.Frame(bottom, padding=(0, 4))
         cmdbar.pack(fill="x")
         ttk.Label(cmdbar, text="G-Code:").pack(side="left")
@@ -1244,6 +1387,12 @@ class App:
         nb.add(tab, text="Diagnose")
         moves = "Der Kopf fährt! Bett frei räumen, Hand in der Nähe des Netzschalters."
         groups = [
+            ("Selbstcheck & Selbstheilung – laufen allein, ohne Rückfragen", [
+                ("S  Selbstcheck", "Befehlsweg, Temperaturfühler, Heizungen kurz (Düse 80 °C, Bett 40 °C), CR-Touch, "
+                 "Referenzfahrt – bei Fehler automatisch Selbstheilung", lambda: self.diag.self_check(), None),
+                ("H  Selbstheilung 2194", "Reset → kalt werden lassen → Motoren aus + warten, nach jeder Stufe "
+                 "Probe-Referenzfahrt; meldet, welche Stufe geholfen hat", lambda: self.diag.heal_2194("von Hand"), None),
+            ]),
             ("Referenzfahrt / CR-Touch (Fehler 2194) – in dieser Reihenfolge", [
                 ("1  CR-Touch-Selbsttest", "Stift aus/ein + Selbsttest, du bestätigst was du siehst – keine Achsbewegung",
                  lambda: self.diag.crtouch_test(), "Achte auf den Stift unter dem Druckkopf. Die App fragt dich nach jedem Schritt."),
@@ -1290,17 +1439,65 @@ class App:
                     row=row, column=0, sticky="w", pady=2)
                 ttk.Label(tab, text=desc, wraplength=650).grid(row=row, column=1, sticky="w", padx=10)
                 row += 1
+        self.auto_heal = tk.BooleanVar(value=self.cfg.get("auto_heal", False))
+        ttk.Checkbutton(tab, variable=self.auto_heal, command=self.save_auto_heal, text=(
+            "Bei Fehler 2194 Selbstheilung automatisch starten (Kopf fährt und kühlt ohne Rückfrage, Push mit Ergebnis)")
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        row += 1
         bar = ttk.Frame(tab)
         bar.grid(row=row, column=0, columnspan=2, sticky="w", pady=(14, 0))
         ttk.Button(bar, text="Test abbrechen (Heizung aus)", command=self.abort_test).pack(side="left")
         tk.Button(bar, text="NOT-HALT (M112)", bg="#c92a2a", fg="white", activebackground="#a51111",
                   command=self.emergency).pack(side="left", padx=10)
-        ttk.Label(tab, foreground="#b36b00", wraplength=820, text=(
-            "Tests nur ohne laufenden Druck. Jeder Test prüft zuerst, ob Befehle über WLAN ankommen. "
-            "Trotzdem drucken bei 2194: Ohne funktionierende Z-Referenz kennt der Drucker die Betthöhe nicht – "
-            "die Düse würde ins Bett fahren. Darum gibt es dafür keinen Umgehungs-Knopf; die Tests zeigen, was zu "
-            "reparieren ist (meist Stecker/Flachbandkabel, sonst CR-Touch tauschen).")).grid(
-            row=row + 1, column=0, columnspan=2, sticky="w", pady=10)
+        ttk.Label(tab, foreground="#b36b00", text=(
+            "Nur ohne laufenden Druck. Bei 2194 gibt es bewusst kein 'trotzdem drucken' – ohne Z-Referenz "
+            "fährt die Düse ins Bett.")).grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=6)
+
+    def build_filament(self, nb):
+        tab = ttk.Frame(nb, padding=10)
+        nb.add(tab, text="Filament")
+        acts = [("Entladen", "Heizt auf 220 °C und zieht das Filament zurück – Meldung, sobald es raus kann",
+                 lambda: self.diag.filament("entladen")),
+                ("Laden", "Neues Filament bis zum Extruder einstecken, dann hier: heizt und fördert 150 mm",
+                 lambda: self.diag.filament("laden")),
+                ("Wechsel im Druck (M600)", "Pausiert, fährt den Kopf nach hinten links und hoch, entlädt", None),
+                ("Pause", "Druck anhalten", None), ("Weiter", "Druck fortsetzen (nach Wechsel/Pause)", None)]
+        cmds = {"Wechsel im Druck (M600)": "M600", "Pause": "PAUSE", "Weiter": "RESUME"}
+        for r, (name, desc, fn) in enumerate(acts):
+            if fn:
+                cmd = lambda n=name, f=fn: self.run_test(n, f, None)
+            else:
+                cmd = lambda n=name: self.printer and self.printer.send_gcode(cmds[n])
+            ttk.Button(tab, text=name, width=24, command=cmd).grid(row=r, column=0, sticky="w", pady=3)
+            ttk.Label(tab, text=desc, wraplength=650).grid(row=r, column=1, sticky="w", padx=10)
+        plan = ttk.LabelFrame(tab, text="Mehrfarbig: Filamentwechsel bei Schicht …", padding=8)
+        plan.grid(row=len(acts), column=0, columnspan=2, sticky="we", pady=(14, 0))
+        self.layers = tk.StringVar()
+        ttk.Entry(plan, textvariable=self.layers, width=24).pack(side="left")
+        ttk.Button(plan, text="Übernehmen", command=self.set_layer_plan).pack(side="left", padx=6)
+        ttk.Label(plan, foreground="#666", wraplength=520, text=(
+            "z. B. '12, 30' – bei Beginn dieser Schichten pausiert der Drucker zum Wechsel (M600), du bekommst einen "
+            "Ton/Push. Filament wechseln, dann 'Weiter'.")).pack(side="left", padx=8)
+
+    def set_layer_plan(self):
+        layers = sorted({int(x) for x in re.findall(r"\d+", self.layers.get())})
+        if self.printer:
+            self.printer.layer_plan, self.printer.layer_done = layers, set()
+        self.append("info", f"Schichtplan: {', '.join(map(str, layers)) or 'keiner'}"
+                    + ("" if self.printer else " – gilt ab dem Verbinden"))
+
+    def save_auto_heal(self):
+        self.cfg["auto_heal"] = self.auto_heal.get()
+        save_json(CONFIG, self.cfg)
+
+    def on_printer_error(self, code):  # aus dem Verbindungs-Thread
+        if code == 2194 and self.cfg.get("auto_heal") and not (getattr(self, "test_thread", None)
+                                                                and self.test_thread.is_alive()):
+            self.emit("info", "Selbstheilung startet automatisch …")
+            self.test_thread = threading.Thread(target=lambda: self.diag.heal_2194("automatisch nach Fehler"),
+                                                daemon=True)
+            self.diag.abort.clear()
+            self.test_thread.start()
 
     def build_values(self, nb):
         tab = ttk.Frame(nb, padding=6)
@@ -1413,11 +1610,11 @@ class App:
         line = f"{datetime.now():%H:%M:%S}  {text}"
         self.logfile.write(f"{line}  [{level}]\n")
         self.logfile.flush()
-        if level in ("alarm", "error") and self.ntfy.get().strip() and time.time() - self.last_push > 60:
+        if level in ("alarm", "error", "push") and self.ntfy.get().strip() and time.time() - self.last_push > 60:
             self.last_push = time.time()
             topic = self.ntfy.get().strip()
             threading.Thread(target=lambda: self._push(topic, text), daemon=True).start()
-        if level == "alarm":
+        if level in ("alarm", "push"):
             self.root.bell()
         if self.only_problems.get() and level in ("info", "dim"):
             return
@@ -1496,6 +1693,9 @@ class App:
         save_json(CONFIG, self.cfg)
         self.printer = Printer(ip, self.emit)
         self.diag = Diagnostics(self.printer, self.emit, self.ask)
+        self.printer.error_hook = self.on_printer_error
+        if self.layers.get().strip():
+            self.set_layer_plan()
         self.printer.start()
         self.tree.delete(*self.tree.get_children())
         self.btn.config(text="Trennen")
@@ -1528,7 +1728,7 @@ class App:
             return self.append("warn", "Es läuft gerade ein Druck – Tests erst danach")
         if self.printer.state.get("state") == 1:
             return self.append("warn", "Der Drucker meldet einen laufenden Druck – Tests erst danach")
-        if not messagebox.askyesno(name, f"{name.strip('1234 ')} starten?\n\n{warn}".strip()):
+        if warn is not None and not messagebox.askyesno(name, f"{name.strip('1234 ')} starten?\n\n{warn}".strip()):
             return
         self.diag.abort.clear()
         self.test_thread = threading.Thread(target=fn, daemon=True)

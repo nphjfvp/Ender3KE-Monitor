@@ -121,7 +121,8 @@ class Printer {
   constructor(ip, emit) {
     Object.assign(this, { ip, emit, state: {}, changed: {}, history: [], events: [], positions: [],
       detector: new Detector(), lastErr: [0, 0], errState: null, attemptStart: null, sessionErrors: [],
-      running: true, connected: false, lastMsg: 0, msgTimes: [], inGap: false, gaps: [], ws: null });
+      running: true, connected: false, lastMsg: 0, msgTimes: [], inGap: false, gaps: [], ws: null,
+      errorHook: null, layerPlan: [], layerDone: new Set() });
     this.timer = setInterval(() => this.watchdog(), 2000);
   }
   connect() {
@@ -196,7 +197,21 @@ class Printer {
     if (!reported && this.lastErr.some(Boolean) && newState !== oldState && newState === this.errState && oldState !== undefined)
       this.onError(this.lastErr, false, true);
     for (const [l, x] of this.detector.feed(t, data, s)) this.emit(l, x);
+    this.watchPrint(data, oldState, t);
     this.emit("status", s);
+  }
+  watchPrint(data, oldState, t) {   // Schichtplan für Filamentwechsel + Filamentsensor
+    if (Number.isInteger(data.layer) && this.state.state === 1) {
+      for (const target of this.layerPlan) {
+        if (data.layer >= target && !this.layerDone.has(target)) {
+          this.layerDone.add(target); this.send("M600");
+          this.emit("push", `Schicht ${target}: Filamentwechsel – Drucker pausiert. Filament wechseln, dann 'Weiter'.`);
+        }
+      }
+    }
+    for (const k of ["materialStatus", "materialDetect"])
+      if (k in data && this.changed[k] === t && oldState === 1)
+        this.emit("alarm", `Filamentsensor meldet ${k} = ${data[k]} – Filament leer oder gerissen? Im Tab 'Filament' wechseln, dann 'Weiter'.`);
   }
   onError(ident, atConnect, again) {
     const [errcode, key] = ident, code = key || errcode, t = nowS();
@@ -225,6 +240,7 @@ class Printer {
     snaps.push({ code, zeit: stamp(), position: a.position || null, dauer_s: a.dauer_s || null, phase: a.phase || null,
                  text: [lines[0], ...a.text], status: { ...this.state } });
     save("snaps", snaps.slice(-15));
+    if (this.errorHook && !atConnect) this.errorHook(code);
   }
   failureAnalysis(now, atConnect) {
     const out = [], res = {};
@@ -462,6 +478,88 @@ class Diag {
       this.emit(r.sekunden / Math.max(prev.sekunden, 1) > 1.25 ? "warn" : "info", "   " + msg + (r.sekunden / Math.max(prev.sekunden, 1) > 1.25 ? " – deutlich langsamer! Heizung/Stecker/Netzteil prüfen" : ""));
     }
   }
+  // ---------- Selbstcheck & Selbstheilung (laufen allein) ----------
+  async heal2194(source) {
+    this.emit("info", `===== Selbstheilung 2194 (${source}) =====`);
+    if (!await this.checkPath()) return "kein Befehlsweg";
+    const lim = (warmLimit() || {}).duese || 35;
+    const stages = [["Reset", null], ["Abkühlen", lim], ["Motoren aus + 5 min", 300]];
+    const steps = []; let cooled = false, result = null;
+    for (let i = 0; i < stages.length; i++) {
+      const [name, arg] = stages[i], nr = `${i + 1}/3`;
+      if (name === "Abkühlen") {
+        const d = this.temps()[0];
+        if (d !== null && d > arg) {
+          cooled = true; this.emit("info", `   Stufe ${nr}: abkühlen bis Düse ≤ ${arg.toFixed(0)} °C (Lüfter voll) …`);
+          ["M104 S0", "M140 S0", "M106 S255"].forEach(c => this.p.send(c, true));
+          const r = await this.waitUntil(() => (this.temps()[0] ?? 999) <= arg || null, 3600);
+          this.p.send("M107", true); if (r === "abbruch") return "abgebrochen";
+        } else this.emit("info", `   Stufe ${nr}: Kopf ist schon kalt (${(d || 0).toFixed(0)} °C) – Test kalt`);
+      } else if (name.startsWith("Motoren")) {
+        this.emit("info", `   Stufe ${nr}: Motoren aus, ${arg / 60} min Pause …`);
+        this.p.send("M84", true); if (await this.wait(arg)) return "abgebrochen";
+      }
+      this.p.send("BLTOUCH_DEBUG COMMAND=reset", true); if (await this.wait(2)) return "abgebrochen";
+      const [r] = await this.g28(`Stufe ${nr} (${name})`); const [d, b] = this.temps();
+      steps.push({ stufe: name, ergebnis: r, duese: d, bett: b });
+      if (r === "abbruch") return "abgebrochen";
+      if (r === "ok") {
+        const meaning = { "Reset": "der CR-Touch hing im Fehlerzustand",
+          "Abkühlen": cooled ? "der Fehler hängt an der Wärme" : "zweiter Versuch klappte – sporadisch, eher Wackelkontakt",
+          "Motoren aus + 5 min": "ein Zustand im Drucker hing, Wärme war es nicht" }[name];
+        result = `geheilt durch '${name}' – ${meaning}`; this.emit("push", `Wieder druckbereit (${result}).`); break;
+      }
+    }
+    if (!result) {
+      result = "nicht heilbar per Software – Hardware: CR-Touch-Stecker/Flachbandkabel prüfen, Finger-Test machen";
+      this.emit("alarm", `Selbstheilung gescheitert: ${result}`);
+    }
+    this.saveResult("Selbstheilung", { zeit: stamp(), anlass: source, stufen: steps, ergebnis: result, befund: result });
+    return result;
+  }
+  async selfCheck() {
+    this.emit("info", "===== Selbstcheck (läuft allein, ca. 3–5 min) =====");
+    const rep = { zeit: stamp() };
+    if (!await this.checkPath()) { this.saveResult("Selbstcheck", { ...rep, befehlsweg: false }); return; }
+    rep.befehlsweg = true;
+    const [d, b] = this.temps();
+    if (d !== null && b !== null && d < 40 && b < 40) {
+      rep.fuehler = Math.abs(d - b) < 6;
+      this.emit(rep.fuehler ? "info" : "warn", `   Temperaturfühler in Ruhe: Düse ${d.toFixed(1)} °C, Bett ${b.toFixed(1)} °C – ${rep.fuehler ? "plausibel" : "weichen stark ab → Fühler/Kabel prüfen"}`);
+    }
+    for (const [key, cmd, target, name, sec, minRise] of [["nozzleTemp", "M104", 80, "Düse", 60, 15], ["bedTemp0", "M140", 40, "Bett", 90, 3]]) {
+      const start = num(this.p.state[key]);
+      if (start === null || start > target - 10) { this.emit("info", `   Heizung ${name}: übersprungen (schon ${(start || 0).toFixed(0)} °C warm)`); continue; }
+      this.p.send(`${cmd} S${target}`, true); const ab = await this.wait(sec); this.p.send(`${cmd} S0`, true);
+      if (ab) { this.emit("warn", "Selbstcheck abgebrochen"); return; }
+      const rise = (num(this.p.state[key]) ?? start) - start; rep["heizung_" + name] = +rise.toFixed(1);
+      this.emit(rise >= minRise ? "info" : "alarm", `   Heizung ${name}: +${rise.toFixed(1)} °C in ${sec} s – ${rise >= minRise ? "ok" : "zu wenig → Heizelement, Stecker oder MOSFET prüfen"}`);
+      if (rise < minRise) rep["heizung_" + name + "_ok"] = false;
+    }
+    this.p.send("BLTOUCH_DEBUG COMMAND=reset", true); if (await this.wait(2)) return;
+    const [r] = await this.g28("Referenzfahrt"); rep.referenz = r; if (r === "abbruch") return;
+    if (r !== "ok") rep.heilung = await this.heal2194("Selbstcheck");
+    const bad = Object.entries(rep).filter(([k, v]) => v === false).map(([k]) => k);
+    this.emit("push", "Selbstcheck fertig: " + (!bad.length && r === "ok" ? "alles ok"
+      : `Probleme bei ${bad.join(", ") || "Referenzfahrt"}${rep.heilung ? " – " + rep.heilung : ""}`));
+    rep.befund = !bad.length && r === "ok" ? "alles ok" : (rep.heilung || bad.join(", "));
+    this.saveResult("Selbstcheck", rep);
+  }
+  // ---------- Filament (Creality-Makros des KE) ----------
+  async filament(action) {
+    const [macro, waitS, done] = action === "entladen"
+      ? ["QUIT_MATERIAL", 30, "Filament ist zurückgezogen – jetzt herausziehen."]
+      : ["LOAD_MATERIAL", 60, "Geladen – kommt sauber Material aus der Düse? Sonst 'Laden' noch einmal."];
+    this.emit("info", `===== Filament ${action} =====`); if (!await this.checkPath()) return;
+    const t0 = nowS(); this.p.send(macro);
+    let r = await this.waitUntil(() => ((this.p.changed.targetNozzleTemp || 0) > t0 && (num(this.p.state.targetNozzleTemp) || 0) >= 200) || null, 15);
+    if (r !== true) { this.emit("alarm", `Drucker reagiert nicht auf ${macro} (Düse wird nicht geheizt) – über das Druckerdisplay wechseln`); return; }
+    this.emit("info", "   Düse heizt …");
+    r = await this.waitUntil(() => (num(this.p.state.nozzleTemp) || 0) >= 215 || null, 300);
+    if (r !== true) { this.emit("warn", `Filament ${action}: Düse wurde nicht heiß (${r})`); return; }
+    if (await this.wait(waitS)) return;
+    this.p.send("M104 S0", true); this.emit("push", done);
+  }
   emergencyStop() {
     this.abort = true; this.p.send("M112");
     this.emit("alarm", "NOT-HALT gesendet. Wirkt nur, wenn der Drucker den Befehl annimmt – sicher ist der Netzschalter. Danach Drucker neu starten.");
@@ -487,6 +585,17 @@ const UI = {
       if (await this.ask("Daten löschen", "Statistik, Fehler-Analysen und Diagnose-Ergebnisse löschen?")) { ["stats", "snaps", "diag"].forEach(k => localStorage.removeItem(k)); this.renderMore(); }
     };
     this.buildTests(); this.renderStatus({}); this.renderMore();
+    $("autoHeal").checked = !!load("cfg", {}).autoHeal;
+    $("autoHeal").onchange = () => save("cfg", { ...load("cfg", {}), autoHeal: $("autoHeal").checked });
+    $("unload").onclick = () => this.runTest("Filament entladen", d => d.filament("entladen"), null);
+    $("load").onclick = () => this.runTest("Filament laden", d => d.filament("laden"), null);
+    for (const [id, cmd] of [["m600", "M600"], ["pause", "PAUSE"], ["resume", "RESUME"]])
+      $(id).onclick = () => this.printer ? this.printer.send(cmd) : this.emit("warn", "Erst verbinden");
+    $("setLayers").onclick = () => {
+      const plan = this.layerPlan();
+      if (this.printer) { this.printer.layerPlan = plan; this.printer.layerDone = new Set(); }
+      this.emit("info", `Schichtplan: ${plan.join(", ") || "keiner"}${this.printer ? "" : " – gilt ab dem Verbinden"}`);
+    };
     setInterval(() => this.tick(), 1000);
     this.emit("info", `Ender 3 V3 KE Monitor ${APP_VERSION} – IP eingeben und verbinden`);
     checkUpdate(false);
@@ -497,9 +606,9 @@ const UI = {
     if (level === "status") { if (!this.statusQueued) { this.statusQueued = true; requestAnimationFrame(() => { this.statusQueued = false; this.renderStatus(this.printer ? this.printer.state : {}); }); } return; }
     const line = `${hms()}  ${p}`;
     this.logLines.push(`${line}  [${level}]`); if (this.logLines.length > 3000) this.logLines.shift();
-    if ((level === "alarm" || level === "error") && Date.now() - this.lastNotify > 30000) {
+    if ((level === "alarm" || level === "error" || level === "push") && (level === "push" || Date.now() - this.lastNotify > 30000)) {
       this.lastNotify = Date.now();
-      if (Bridge) { Bridge.notify(level === "error" ? "Druckerfehler" : "Achtung", String(p)); Bridge.vibrate(); }
+      if (Bridge) { Bridge.notify({ error: "Druckerfehler", alarm: "Achtung", push: "KE Monitor" }[level], String(p)); Bridge.vibrate(); }
     }
     if ($("onlyProblems").checked && (level === "info" || level === "dim")) return;
     const log = $("log"), div = document.createElement("div");
@@ -530,6 +639,8 @@ const UI = {
     const ip = $("ip").value.trim(); if (!ip) return;
     save("cfg", { ...load("cfg", {}), ip });
     this.printer = new Printer(ip, this.emit); this.diag = new Diag(this.printer, this.emit, (t, x) => this.ask(t, x));
+    this.printer.errorHook = code => this.autoHeal(code);
+    this.printer.layerPlan = this.layerPlan();
     this.printer.connect(); $("connect").textContent = "Trennen"; this.emit("info", `Verbinde mit ${ip} …`);
     if (Bridge) Bridge.keepScreenOn(true);
   },
@@ -594,6 +705,9 @@ const UI = {
   buildTests() {
     const moves = "Der Kopf fährt! Bett frei räumen, Hand in der Nähe des Netzschalters.";
     const groups = [
+      ["Selbstcheck & Selbstheilung – laufen allein", [
+        ["S", "Selbstcheck", "Befehlsweg, Temperaturfühler, Heizungen kurz (Düse 80 °C, Bett 40 °C), CR-Touch, Referenzfahrt – bei Fehler automatisch Selbstheilung.", d => d.selfCheck(), null],
+        ["H", "Selbstheilung 2194", "Reset → kalt werden lassen → Motoren aus + warten, jeweils Probe-Referenzfahrt; meldet, welche Stufe geholfen hat.", d => d.heal2194("von Hand"), null]]],
       ["Fehler nur nach einem Druck (warm)", [
         ["A", "CR-Touch zurücksetzen", "Reset + Referenzfahrt – direkt nach einem Druck. Klappt das, ersetzt es Aus/An + Warten.", d => d.resetRetry(), "Der Kopf fährt! Bett frei räumen."],
         ["B", "Wärme-Test (1–2 h)", "Kalt testen, 15 min heizen, dann alle 4 min testen bis es wieder geht – findet die Temperatur für 'Druckbereit'.", d => d.thermalTest(), "Kopf fährt, Düse 220 °C, Bett 60 °C. Nicht unbeaufsichtigt lassen, App offen lassen."],
@@ -623,11 +737,18 @@ const UI = {
     if (!this.printer) return this.emit("warn", "Erst verbinden");
     if (this.running) return this.emit("warn", "Es läuft schon ein Test");
     if (this.printer.state.state === 1) return this.emit("warn", "Der Drucker meldet einen laufenden Druck – Tests erst danach");
-    if (!await this.ask(name, `${name} starten?\n\n${warn}`)) return;
+    if (warn !== null && !await this.ask(name, `${name} starten?\n\n${warn}`)) return;
     this.showTab("live"); this.diag.abort = false; this.running = name;
     try { await fn(this.diag); } catch (e) { this.emit("error", `Test-Fehler: ${e.message}`); }
     finally { this.running = null; this.renderMore(); }
   },
+  autoHeal(code) {
+    if (code !== 2194 || !load("cfg", {}).autoHeal || this.running) return;
+    this.emit("info", "Selbstheilung startet automatisch …");
+    this.diag.abort = false; this.running = "Selbstheilung";
+    this.diag.heal2194("automatisch nach Fehler").catch(e => this.emit("error", e.message)).finally(() => { this.running = null; });
+  },
+  layerPlan() { return [...new Set(($("layers").value.match(/\d+/g) || []).map(Number))].sort((a, b) => a - b); },
   abortTest() { if (this.diag && this.running) { this.diag.heatersOff(); this.emit("warn", "Test abgebrochen – Heizung aus"); } },
   renderMore() {
     const fill = (id, items) => {

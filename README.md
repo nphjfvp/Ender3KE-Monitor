@@ -35,6 +35,11 @@ unter *Dokumente* legen, nicht unter *Programme*.
 * **Diagnose-Tests:** CR-Touch-Selbsttest, Referenzfahrt einzeln, Finger-Test, Homing-Serie,
   CR-Touch zurücksetzen, Wärme-Test (findet die Temperatur, ab der wieder gedruckt werden kann), Schnell abkühlen,
   Heiztests Düse/Bett mit Trendvergleich
+* **Selbstcheck & Selbstheilung (laufen allein):** Befehlsweg, Temperaturfühler, Heizungen kurz, CR-Touch,
+  Referenzfahrt; bei 2194 Heil-Leiter Reset → Abkühlen → Motoren aus + warten mit Probe-Referenzfahrt nach jeder Stufe,
+  auf Wunsch automatisch bei jedem 2194
+* **Filament per Fernsteuerung:** Entladen/Laden (Creality-Makros `QUIT_MATERIAL`/`LOAD_MATERIAL`), Wechsel im Druck
+  (`M600`), Pause/Weiter, mehrfarbig nach Schichtplan, Meldung bei leerem Filament
 * **Nur Windows:** Log-Export/klippy.log analysieren, HTML-Prüfbericht, Moonraker-Funktionen (nach Root)
 
 Verbindung: `ws://<Drucker-IP>:9999` – die Schnittstelle, die der KE ab Werk für Creality Print anbietet.
