@@ -10,6 +10,15 @@ window.ERROR_CODES = {
    "Diagnose-Tab: CR-Touch-Selbsttest → Finger-Test → Homing-Serie grenzt die Ursache ein"
   ]
  ],
+ "2022": [
+  "Referenzfahrt X/Y/Z gescheitert oder Achse ruckelt (Motor/Endschalter)",
+  [
+   "Motorkabel X und Y am Mainboard: fest, nicht verdreht, nicht vertauscht?",
+   "Endschalter: Fremdkörper am Y-Endschalter, der zu früh auslöst?",
+   "Pins der Motor- und Endschalterkabel auf Verbiegen prüfen",
+   "Diagnose-Tab: 'Referenzfahrt einzeln' zeigt, welche Achse scheitert"
+  ]
+ ],
  "2401": [
   "Höhenanomalie – Dehnungsmessstreifen unter dem Bett",
   [

@@ -40,7 +40,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import websocket  # pip install websocket-client
 
-VERSION = "2.6"  # erhöhen + auf main pushen = neues Release (siehe README)
+VERSION = "2.7"  # erhöhen + auf main pushen = neues Release (siehe README)
 REPO = "nphjfvp/ender3ke-monitor"
 LOGDIR = Path("logs")
 CONFIG = Path("einstellungen.json")
@@ -59,6 +59,11 @@ ERROR_CODES = {
         "Stift von Hand antippen – läuft er leicht? Kein Filament/Schmutz im Sensor",
         "Kabel auf Knick/Quetschung entlang der X-Achse prüfen",
         "Diagnose-Tab: CR-Touch-Selbsttest → Finger-Test → Homing-Serie grenzt die Ursache ein"]),
+    2022: ("Referenzfahrt X/Y/Z gescheitert oder Achse ruckelt (Motor/Endschalter)", [
+        "Motorkabel X und Y am Mainboard: fest, nicht verdreht, nicht vertauscht?",
+        "Endschalter: Fremdkörper am Y-Endschalter, der zu früh auslöst?",
+        "Pins der Motor- und Endschalterkabel auf Verbiegen prüfen",
+        "Diagnose-Tab: 'Referenzfahrt einzeln' zeigt, welche Achse scheitert"]),
     2401: ("Höhenanomalie – Dehnungsmessstreifen unter dem Bett", [
         "Düse von Filamentresten befreien (Rest auf der Düse verfälscht die Berührungsmessung)",
         "PEI-Platte abnehmen: nichts darunter, Magnetfläche sauber und plan",
