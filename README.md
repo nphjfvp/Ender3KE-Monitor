@@ -40,6 +40,10 @@ unter *Dokumente* legen, nicht unter *Programme*.
   auf Wunsch automatisch bei jedem 2194
 * **Filament per Fernsteuerung:** Entladen/Laden (Creality-Makros `QUIT_MATERIAL`/`LOAD_MATERIAL`), Wechsel im Druck
   (`M600`), Pause/Weiter, mehrfarbig nach Schichtplan, Meldung bei leerem Filament
+* **Druck:** Pause/Weiter/Stopp, letzte Datei neu starten, Z-Offset der ersten Schicht live in 0,02-mm-Schritten
+  korrigieren und merken, Verlauf der Auto-Kalibrierung (`autoLevelResult`) mit Ausreißer-Warnung,
+  optional Pause bei Filamentsensor-Meldung
+* **Android im Hintergrund:** Vordergrunddienst hält die Verbindung, Fehler kommen als Benachrichtigung
 * **Nur Windows:** Log-Export/klippy.log analysieren, HTML-Prüfbericht, Moonraker-Funktionen (nach Root)
 
 Verbindung: `ws://<Drucker-IP>:9999` – die Schnittstelle, die der KE ab Werk für Creality Print anbietet.

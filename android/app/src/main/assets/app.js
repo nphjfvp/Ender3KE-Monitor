@@ -17,6 +17,8 @@ const PHASES = [[[110, 83], "Z-Referenzfahrt mit dem CR-Touch (Sonde über Bettm
 const Z_HOMED = [110, 110, 5];
 const NOISY = /temp|time|progress|position|speed|flow|layer|length|pct|fan/i;
 const WATCH = /err|state|status|warn|fault|abnormal|fail|home|level|selftest/i;
+const GCODE_DIR = "/usr/data/printer_data/gcodes/";   // virtual_sdcard-Pfad laut KE-Konfiguration
+const Z_LIMIT = 0.5;                                   // mm – mehr ist fast sicher ein Tippfehler
 const WIKI = c => `https://wiki.creality.com/en/ender-series/ender-3-v3-ke/troubleshooting/${c}-error-trouble-shooting`;
 
 // ---------------------------------------------------------------------------
@@ -122,7 +124,7 @@ class Printer {
     Object.assign(this, { ip, emit, state: {}, changed: {}, history: [], events: [], positions: [],
       detector: new Detector(), lastErr: [0, 0], errState: null, attemptStart: null, sessionErrors: [],
       running: true, connected: false, lastMsg: 0, msgTimes: [], inGap: false, gaps: [], ws: null,
-      errorHook: null, layerPlan: [], layerDone: new Set() });
+      errorHook: null, layerPlan: [], layerDone: new Set(), zDefault: 0, zApplied: false, runoutPause: false });
     this.timer = setInterval(() => this.watchdog(), 2000);
   }
   connect() {
@@ -165,6 +167,7 @@ class Printer {
       if (!(k in this.state) || JSON.stringify(old) === JSON.stringify(v)) continue;   // erstes Paket ist kein Wechsel
       this.changed[k] = t;
       if (!NOISY.test(k) && k !== "err") { this.events.push([t, k, old, v]); if (this.events.length > 500) this.events.shift(); }
+      if (k === "autoLevelResult") this.recordZ(v);
       if (k === "autohome") this.emit("dim", `Referenzfahrt: ${homeText(v)}  (${v})`);
       else if (k === "state") this.emit("dim", `Zustand: ${stateText(old)} → ${stateText(v)}`);
       else if (k !== "err" && WATCH.test(k) && typeof v !== "object") this.emit("dim", `${k}: ${old} → ${v}`);
@@ -179,7 +182,7 @@ class Printer {
     if (this.history.length > 6000) this.history.shift();
     const newState = s.state;
     if (newState === 1 && oldState !== undefined && oldState !== 1) {
-      this.attemptStart = t; this.emit("info", "Druckstart erkannt – Ablauf wird mitgeschnitten");
+      this.attemptStart = t; this.zApplied = false; this.emit("info", "Druckstart erkannt – Ablauf wird mitgeschnitten");
       const lim = warmLimit(), cur = num(s.nozzleTemp);
       if (lim && cur !== null && cur > lim.duese)
         this.emit("alarm", `Druckstart mit warmem Kopf: Düse ${cur.toFixed(0)} °C – im Wärme-Test ging die Z-Referenz erst unter ${lim.duese.toFixed(0)} °C wieder. 2194 ist wahrscheinlich.`);
@@ -200,7 +203,23 @@ class Printer {
     this.watchPrint(data, oldState, t);
     this.emit("status", s);
   }
-  watchPrint(data, oldState, t) {   // Schichtplan für Filamentwechsel + Filamentsensor
+  recordZ(value) {   // autoLevelResult ('2:0.04') = Messwert der Auto-Kalibrierung
+    const m = /^\s*(\d+)\s*:\s*(-?[\d.]+)/.exec(String(value || "")); if (!m) return;
+    const z = +m[2], hist = load("zlog", []), prev = hist.slice(-10).map(h => h.wert);
+    hist.push({ zeit: stamp(), nr: +m[1], wert: z, datei: String(this.state.printFileName || "").split("/").pop() });
+    save("zlog", hist.slice(-500));
+    if (prev.length >= 3) {
+      const sorted = [...prev].sort((a, b) => a - b), mid = sorted.length >> 1;
+      const med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+      if (Math.abs(z - med) > 0.05)
+        this.emit("warn", `Z-Kalibrierung misst ${z >= 0 ? "+" : ""}${z.toFixed(3)} mm, sonst um ${med.toFixed(3)} mm – Abweichung ${(z - med >= 0 ? "+" : "")}${(z - med).toFixed(3)} mm. Düse sauber? Bett/PEI-Platte plan? Erste Schicht beobachten.`);
+    }
+  }
+  watchPrint(data, oldState, t) {   // Schichtplan, gemerkter Z-Offset, Filamentsensor
+    if (data.layer === 1 && this.state.state === 1 && this.zDefault && !this.zApplied) {
+      this.zApplied = true; this.send(`SET_GCODE_OFFSET Z=${this.zDefault.toFixed(3)}`);
+      this.emit("info", `Gemerkten Z-Offset ${this.zDefault >= 0 ? "+" : ""}${this.zDefault.toFixed(3)} mm für diesen Druck gesetzt`);
+    }
     if (Number.isInteger(data.layer) && this.state.state === 1) {
       for (const target of this.layerPlan) {
         if (data.layer >= target && !this.layerDone.has(target)) {
@@ -210,8 +229,10 @@ class Printer {
       }
     }
     for (const k of ["materialStatus", "materialDetect"])
-      if (k in data && this.changed[k] === t && oldState === 1)
-        this.emit("alarm", `Filamentsensor meldet ${k} = ${data[k]} – Filament leer oder gerissen? Im Tab 'Filament' wechseln, dann 'Weiter'.`);
+      if (k in data && this.changed[k] === t && oldState === 1) {
+        if (this.runoutPause) this.send("PAUSE");
+        this.emit("alarm", `Filamentsensor meldet ${k} = ${data[k]} – Filament leer oder gerissen? ${this.runoutPause ? "Druck pausiert. " : ""}Im Tab 'Druck' wechseln, dann 'Weiter'.`);
+      }
   }
   onError(ident, atConnect, again) {
     const [errcode, key] = ident, code = key || errcode, t = nowS();
@@ -560,6 +581,14 @@ class Diag {
     if (await this.wait(waitS)) return;
     this.p.send("M104 S0", true); this.emit("push", done);
   }
+  async restartPrint() {
+    const path = String(this.p.state.printFileName || "");
+    if (!path) { this.emit("warn", "Der Drucker meldet keine letzte Druckdatei"); return; }
+    const rel = path.startsWith(GCODE_DIR) ? path.slice(GCODE_DIR.length) : path.split("/").pop();
+    const t0 = nowS(); this.p.send(`SDCARD_PRINT_FILE FILENAME="${rel}"`);
+    const r = await this.waitUntil(() => ((this.p.changed.state || 0) > t0 && this.p.state.state === 1) || null, 30);
+    this.emit(r === true ? "info" : "alarm", `Neustart von ${rel}: ${r === true ? "läuft" : "Drucker hat nicht gestartet – über das Display oder Creality Print starten"}`);
+  }
   emergencyStop() {
     this.abort = true; this.p.send("M112");
     this.emit("alarm", "NOT-HALT gesendet. Wirkt nur, wenn der Drucker den Befehl annimmt – sicher ist der Netzschalter. Danach Drucker neu starten.");
@@ -582,13 +611,23 @@ const UI = {
     $("checkUpdate").onclick = () => checkUpdate(true);
     $("copyLog").onclick = () => this.copyLog();
     $("clearData").onclick = async () => {
-      if (await this.ask("Daten löschen", "Statistik, Fehler-Analysen und Diagnose-Ergebnisse löschen?")) { ["stats", "snaps", "diag"].forEach(k => localStorage.removeItem(k)); this.renderMore(); }
+      if (await this.ask("Daten löschen", "Statistik, Fehler-Analysen und Diagnose-Ergebnisse löschen?")) { ["stats", "snaps", "diag", "zlog"].forEach(k => localStorage.removeItem(k)); this.renderMore(); }
     };
     this.buildTests(); this.renderStatus({}); this.renderMore();
     $("autoHeal").checked = !!load("cfg", {}).autoHeal;
     $("autoHeal").onchange = () => save("cfg", { ...load("cfg", {}), autoHeal: $("autoHeal").checked });
     $("unload").onclick = () => this.runTest("Filament entladen", d => d.filament("entladen"), null);
     $("load").onclick = () => this.runTest("Filament laden", d => d.filament("laden"), null);
+    this.zNow = load("cfg", {}).zDefault || 0; this.zLabel();
+    $("zUp").onclick = () => this.babystep(+0.02); $("zDown").onclick = () => this.babystep(-0.02);
+    $("zSave").onclick = () => {
+      save("cfg", { ...load("cfg", {}), zDefault: this.zNow }); if (this.printer) this.printer.zDefault = this.zNow;
+      this.emit("info", this.zNow ? `Z-Offset ${this.zNow.toFixed(3)} mm gemerkt – wird bei Schicht 1 jedes Drucks gesetzt` : "Gemerkter Z-Offset gelöscht"); this.zLabel();
+    };
+    $("runout").checked = !!load("cfg", {}).runoutPause;
+    $("runout").onchange = () => { save("cfg", { ...load("cfg", {}), runoutPause: $("runout").checked }); if (this.printer) this.printer.runoutPause = $("runout").checked; };
+    $("stop").onclick = async () => { if (this.printer && await this.ask("Stopp", "Druck wirklich abbrechen?")) this.printer.send("CANCEL_PRINT"); };
+    $("restart").onclick = async () => { if (this.printer && await this.ask("Neu starten", "Die letzte Druckdatei noch einmal drucken? Bett frei?")) this.diag.restartPrint(); };
     for (const [id, cmd] of [["m600", "M600"], ["pause", "PAUSE"], ["resume", "RESUME"]])
       $(id).onclick = () => this.printer ? this.printer.send(cmd) : this.emit("warn", "Erst verbinden");
     $("setLayers").onclick = () => {
@@ -634,15 +673,16 @@ const UI = {
     if (this.printer) {
       this.abortTest(); this.printer.stop(); this.printer = this.diag = null;
       $("connect").textContent = "Verbinden"; this.setDot("getrennt", ""); this.emit("info", "Getrennt");
-      if (Bridge) Bridge.keepScreenOn(false); return;
+      if (Bridge && Bridge.monitor) Bridge.monitor(false); return;
     }
     const ip = $("ip").value.trim(); if (!ip) return;
     save("cfg", { ...load("cfg", {}), ip });
     this.printer = new Printer(ip, this.emit); this.diag = new Diag(this.printer, this.emit, (t, x) => this.ask(t, x));
     this.printer.errorHook = code => this.autoHeal(code);
+    const cfg = load("cfg", {}); this.printer.zDefault = cfg.zDefault || 0; this.printer.runoutPause = !!cfg.runoutPause;
     this.printer.layerPlan = this.layerPlan();
     this.printer.connect(); $("connect").textContent = "Trennen"; this.emit("info", `Verbinde mit ${ip} …`);
-    if (Bridge) Bridge.keepScreenOn(true);
+    if (Bridge && Bridge.monitor) Bridge.monitor(true);   // Hintergrunddienst: Überwachung läuft weiter, wenn die App zu ist
   },
   setDot(text, cls) { const d = $("dot"); d.textContent = "● " + text; d.className = cls; },
   tick() {
@@ -742,6 +782,13 @@ const UI = {
     try { await fn(this.diag); } catch (e) { this.emit("error", `Test-Fehler: ${e.message}`); }
     finally { this.running = null; this.renderMore(); }
   },
+  babystep(dz) {
+    if (!this.printer || this.printer.state.state !== 1) return this.emit("warn", "Z-Korrektur nur während eines Drucks");
+    if (Math.abs(this.zNow + dz) > Z_LIMIT) return this.emit("warn", `Mehr als ±${Z_LIMIT} mm Korrektur – da stimmt etwas anderes nicht`);
+    this.zNow = Math.round((this.zNow + dz) * 1000) / 1000;
+    this.printer.send(`SET_GCODE_OFFSET Z_ADJUST=${dz > 0 ? "+" : ""}${dz.toFixed(3)} MOVE=1`); this.zLabel();
+  },
+  zLabel() { $("zState").textContent = `aktuell ${this.zNow.toFixed(3)} mm · gemerkt ${(load("cfg", {}).zDefault || 0).toFixed(3)} mm`; },
   autoHeal(code) {
     if (code !== 2194 || !load("cfg", {}).autoHeal || this.running) return;
     this.emit("info", "Selbstheilung startet automatisch …");
@@ -759,6 +806,9 @@ const UI = {
     fill("stats", Object.entries(load("stats", {})).sort((a, b) => b[1].length - a[1].length)
       .map(([c, v]) => `${v.length}x ${explainCode(c)[0]}\nzuletzt ${v[v.length - 1]}`));
     fill("snaps", load("snaps", []).slice().reverse().map(s => `${s.zeit}\n${s.text.join("\n")}`));
+    const zl = load("zlog", []);
+    fill("zlog", zl.length ? [`${zl.length} Messungen, Spanne ${Math.min(...zl.map(h => h.wert)).toFixed(3)} … ${Math.max(...zl.map(h => h.wert)).toFixed(3)} mm\n` +
+      zl.slice(-12).reverse().map(h => `${h.zeit}  ${h.wert.toFixed(3)} mm  ${h.datei}`).join("\n")] : []);
     fill("diagres", Object.entries(load("diag", {})).map(([k, runs]) => {
       const r = runs[runs.length - 1]; return `${k} (${runs.length} Läufe) – ${r.zeit}\n${r.befund || r.ergebnis || JSON.stringify(r)}`;
     }));

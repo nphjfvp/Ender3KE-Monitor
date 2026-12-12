@@ -40,12 +40,15 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import websocket  # pip install websocket-client
 
-VERSION = "2.7"  # erhöhen + auf main pushen = neues Release (siehe README)
+VERSION = "2.8"  # erhöhen + auf main pushen = neues Release (siehe README)
 REPO = "nphjfvp/ender3ke-monitor"
 LOGDIR = Path("logs")
 CONFIG = Path("einstellungen.json")
 STATSFILE = LOGDIR / "fehlerstatistik.json"
 DIAGFILE = LOGDIR / "diagnose_historie.json"
+ZFILE = LOGDIR / "z_offset_verlauf.json"
+GCODE_DIR = "/usr/data/printer_data/gcodes/"  # virtual_sdcard-Pfad laut KE-Konfiguration
+Z_LIMIT = 0.5  # mm – größere Korrekturen sind fast sicher ein Tippfehler
 TEMPS = [("nozzleTemp", "targetNozzleTemp", "Düse"), ("bedTemp0", "targetBedTemp0", "Bett")]
 
 # ---------------------------------------------------------------------------
@@ -353,6 +356,9 @@ class Printer:
         self.error_hook = None      # App: Selbstheilung automatisch starten
         self.layer_plan = []        # Schichten, bei denen M600 (Filamentwechsel) kommt
         self.layer_done = set()
+        self.z_default = 0.0        # gemerkter Z-Offset, wird bei Schicht 1 jedes Drucks gesetzt
+        self.z_applied = False
+        self.runout_pause = False   # bei Filamentsensor-Meldung selbst pausieren
         self.lock = threading.Lock()
 
     # ---------- Creality-WebSocket (Port 9999) ----------
@@ -424,6 +430,8 @@ class Printer:
             self.changed[k] = t
             if not NOISY_FIELDS.search(k) and k != "err":
                 self.events.append((t, k, old, v))
+            if k == "autoLevelResult":
+                self.record_z(v)
             if k == "autohome":
                 self.emit("dim", f"Referenzfahrt: {home_text(v)}  ({v})")
             elif k == "state":
@@ -437,6 +445,7 @@ class Printer:
         new_state = self.state.get("state")
         if new_state == 1 and old_state not in (None, 1):
             self.attempt_start = t
+            self.z_applied = False
             self.emit("info", "Druckstart erkannt – Ablauf wird mitgeschnitten")
             lim, cur = warm_limit(), num(self.state.get("nozzleTemp"))
             if lim and cur is not None and cur > lim["duese"]:
@@ -466,9 +475,30 @@ class Printer:
         self.watch_print(data, old_state)
         self.emit("status", dict(self.state))
 
+    def record_z(self, value):
+        """autoLevelResult ('2:0.04') = Messwert der Auto-Kalibrierung; Verlauf speichern, Ausreißer melden."""
+        m = re.match(r"\s*(\d+)\s*:\s*(-?[\d.]+)", str(value or ""))
+        if not m:
+            return
+        z = float(m[2])
+        hist = load_json(ZFILE, [])
+        prev = [h["wert"] for h in hist[-10:]]
+        hist.append({"zeit": now_str(), "nr": int(m[1]), "wert": z,
+                     "datei": Path(str(self.state.get("printFileName") or "")).name})
+        save_json(ZFILE, hist[-500:])
+        if len(prev) >= 3:
+            med = statistics.median(prev)
+            if abs(z - med) > 0.05:
+                self.emit("warn", f"Z-Kalibrierung misst {z:+.3f} mm, sonst um {med:+.3f} mm – Abweichung "
+                                  f"{z - med:+.3f} mm. Düse sauber? Bett/PEI-Platte plan? Erste Schicht beobachten.")
+
     def watch_print(self, data, old_state):
-        """Schichtplan für Filamentwechsel und Filamentsensor während des Drucks."""
+        """Schichtplan, gemerkter Z-Offset und Filamentsensor während des Drucks."""
         layer = data.get("layer")
+        if layer == 1 and self.state.get("state") == 1 and self.z_default and not self.z_applied:
+            self.z_applied = True
+            self.send_gcode(f"SET_GCODE_OFFSET Z={self.z_default:.3f}")
+            self.emit("info", f"Gemerkten Z-Offset {self.z_default:+.3f} mm für diesen Druck gesetzt")
         if isinstance(layer, int) and self.state.get("state") == 1:
             for target in self.layer_plan:
                 if layer >= target and target not in self.layer_done:
@@ -478,8 +508,11 @@ class Printer:
                                       "dann 'Weiter' drücken.")
         for k in ("materialStatus", "materialDetect"):
             if k in data and k in self.changed and self.changed[k] >= self.last_msg and old_state == 1:
+                if self.runout_pause:
+                    self.send_gcode("PAUSE")
                 self.emit("alarm", f"Filamentsensor meldet {k} = {data[k]} – Filament leer oder gerissen? "
-                                   "Im Tab 'Filament' wechseln, dann 'Weiter'.")
+                                   + ("Druck pausiert. " if self.runout_pause else "")
+                                   + "Im Tab 'Druck' wechseln, dann 'Weiter'.")
 
     def data_rate(self):
         t = time.time()
@@ -1186,6 +1219,18 @@ class Diagnostics:
         self.p.send_gcode("M104 S0", quiet=True)
         self.emit("push", done)
 
+    def restart_print(self):
+        """Letzte Druckdatei erneut starten (SDCARD_PRINT_FILE), prüft ob der Drucker wirklich startet."""
+        path = str(self.p.state.get("printFileName") or "")
+        if not path:
+            return self.emit("warn", "Der Drucker meldet keine letzte Druckdatei")
+        rel = path[len(GCODE_DIR):] if path.startswith(GCODE_DIR) else Path(path).name
+        t0 = time.time()
+        self.p.send_gcode(f'SDCARD_PRINT_FILE FILENAME="{rel}"')
+        r = self.wait_until(lambda: (self.p.changed.get("state", 0) > t0 and self.p.state.get("state") == 1) or None, 30)
+        self.emit("info" if r is True else "alarm", f"Neustart von {rel}: " + (
+            "läuft" if r is True else "Drucker hat nicht gestartet – über das Display oder Creality Print starten"))
+
     def emergency_stop(self):
         self.abort.set()
         self.p.send_gcode("M112")
@@ -1460,29 +1505,106 @@ class App:
 
     def build_filament(self, nb):
         tab = ttk.Frame(nb, padding=10)
-        nb.add(tab, text="Filament")
-        acts = [("Entladen", "Heizt auf 220 °C und zieht das Filament zurück – Meldung, sobald es raus kann",
-                 lambda: self.diag.filament("entladen")),
-                ("Laden", "Neues Filament bis zum Extruder einstecken, dann hier: heizt und fördert 150 mm",
-                 lambda: self.diag.filament("laden")),
-                ("Wechsel im Druck (M600)", "Pausiert, fährt den Kopf nach hinten links und hoch, entlädt", None),
-                ("Pause", "Druck anhalten", None), ("Weiter", "Druck fortsetzen (nach Wechsel/Pause)", None)]
-        cmds = {"Wechsel im Druck (M600)": "M600", "Pause": "PAUSE", "Weiter": "RESUME"}
-        for r, (name, desc, fn) in enumerate(acts):
-            if fn:
-                cmd = lambda n=name, f=fn: self.run_test(n, f, None)
-            else:
-                cmd = lambda n=name: self.printer and self.printer.send_gcode(cmds[n])
-            ttk.Button(tab, text=name, width=24, command=cmd).grid(row=r, column=0, sticky="w", pady=3)
-            ttk.Label(tab, text=desc, wraplength=650).grid(row=r, column=1, sticky="w", padx=10)
+        nb.add(tab, text="Druck")
+        send = lambda c: self.printer and self.printer.send_gcode(c)
+        row = 0
+
+        def head(text):
+            nonlocal row
+            ttk.Label(tab, text=text, font=("Segoe UI", 10, "bold")).grid(row=row, column=0, columnspan=2, sticky="w",
+                                                                        pady=(10 if row else 0, 2))
+            row += 1
+
+        def line(name, desc, cmd):
+            nonlocal row
+            ttk.Button(tab, text=name, width=24, command=cmd).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Label(tab, text=desc, wraplength=650).grid(row=row, column=1, sticky="w", padx=10)
+            row += 1
+
+        head("Druck steuern")
+        line("Pause", "Druck anhalten (Kopf fährt zur Seite)", lambda: send("PAUSE"))
+        line("Weiter", "Druck fortsetzen (nach Pause oder Filamentwechsel)", lambda: send("RESUME"))
+        line("Stopp", "Druck abbrechen – Heizungen aus, Kopf nach hinten", self.stop_print)
+        line("Neu starten", "Letzte Druckdatei noch einmal drucken", lambda: self.confirm_then(
+            "Neu starten", "Die letzte Druckdatei noch einmal drucken? Bett frei?", self.diag.restart_print))
+
+        head("Erste Schicht: Z-Offset (während des Drucks)")
+        z = ttk.Frame(tab)
+        z.grid(row=row, column=0, columnspan=2, sticky="w")
+        row += 1
+        ttk.Button(z, text="▲ Düse höher 0,02", command=lambda: self.babystep(+0.02)).pack(side="left")
+        ttk.Button(z, text="▼ Düse tiefer 0,02", command=lambda: self.babystep(-0.02)).pack(side="left", padx=4)
+        ttk.Button(z, text="Als Standard merken", command=self.save_z).pack(side="left", padx=4)
+        ttk.Button(z, text="Z-Verlauf", command=self.show_z).pack(side="left", padx=4)
+        self.z_label = ttk.Label(z, text="")
+        self.z_label.pack(side="left", padx=10)
+        self.z_now = float(self.cfg.get("z_default", 0.0))
+        self.update_z_label()
+
+        head("Filament")
+        line("Entladen", "Heizt auf 220 °C und zieht das Filament zurück – Meldung, sobald es raus kann",
+             lambda: self.run_test("Entladen", lambda: self.diag.filament("entladen"), None))
+        line("Laden", "Neues Filament bis zum Extruder einstecken, dann hier: heizt und fördert 150 mm",
+             lambda: self.run_test("Laden", lambda: self.diag.filament("laden"), None))
+        line("Wechsel im Druck (M600)", "Pausiert, fährt den Kopf nach hinten links und hoch, entlädt", lambda: send("M600"))
+        self.runout = tk.BooleanVar(value=self.cfg.get("runout_pause", False))
+        ttk.Checkbutton(tab, variable=self.runout, command=self.save_runout, text=(
+            "Meldet der Filamentsensor 'leer', pausiert die App den Druck selbst (zusätzlich zur Firmware)")).grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=4)
+        row += 1
         plan = ttk.LabelFrame(tab, text="Mehrfarbig: Filamentwechsel bei Schicht …", padding=8)
-        plan.grid(row=len(acts), column=0, columnspan=2, sticky="we", pady=(14, 0))
+        plan.grid(row=row, column=0, columnspan=2, sticky="we", pady=(10, 0))
         self.layers = tk.StringVar()
         ttk.Entry(plan, textvariable=self.layers, width=24).pack(side="left")
         ttk.Button(plan, text="Übernehmen", command=self.set_layer_plan).pack(side="left", padx=6)
         ttk.Label(plan, foreground="#666", wraplength=520, text=(
             "z. B. '12, 30' – bei Beginn dieser Schichten pausiert der Drucker zum Wechsel (M600), du bekommst einen "
             "Ton/Push. Filament wechseln, dann 'Weiter'.")).pack(side="left", padx=8)
+
+    def confirm_then(self, title, text, fn):
+        if self.printer and messagebox.askyesno(title, text, parent=self.root):
+            threading.Thread(target=fn, daemon=True).start()
+
+    def stop_print(self):
+        if self.printer and messagebox.askyesno("Stopp", "Druck wirklich abbrechen?", parent=self.root):
+            self.printer.send_gcode("CANCEL_PRINT")
+
+    def babystep(self, dz):
+        if not self.printer or self.printer.state.get("state") != 1:
+            return self.append("warn", "Z-Korrektur nur während eines Drucks")
+        if abs(self.z_now + dz) > Z_LIMIT:
+            return self.append("warn", f"Mehr als ±{Z_LIMIT} mm Korrektur – da stimmt etwas anderes nicht")
+        self.z_now = round(self.z_now + dz, 3)
+        self.printer.send_gcode(f"SET_GCODE_OFFSET Z_ADJUST={dz:+.3f} MOVE=1")
+        self.update_z_label()
+
+    def save_z(self):
+        self.cfg["z_default"] = self.z_now
+        save_json(CONFIG, self.cfg)
+        if self.printer:
+            self.printer.z_default = self.z_now
+        self.append("info", f"Z-Offset {self.z_now:+.3f} mm gemerkt – wird ab jetzt bei Schicht 1 jedes Drucks gesetzt"
+                    if self.z_now else "Gemerkter Z-Offset gelöscht")
+        self.update_z_label()
+
+    def update_z_label(self):
+        self.z_label.config(text=f"aktuell {self.z_now:+.3f} mm, gemerkt {float(self.cfg.get('z_default', 0)):+.3f} mm")
+
+    def show_z(self):
+        hist = load_json(ZFILE, [])
+        if not hist:
+            return self.append("info", "Noch keine Z-Kalibrierung aufgezeichnet (kommt beim nächsten Druckstart)")
+        vals = [h["wert"] for h in hist]
+        self.append("info", f"===== Z-Kalibrierung: {len(vals)} Messungen, Median {statistics.median(vals):+.3f} mm, "
+                            f"Spanne {min(vals):+.3f} … {max(vals):+.3f} mm =====")
+        for h in hist[-15:]:
+            self.append("info", f"   {h['zeit']}  {h['wert']:+.3f} mm  {h['datei']}")
+
+    def save_runout(self):
+        self.cfg["runout_pause"] = self.runout.get()
+        save_json(CONFIG, self.cfg)
+        if self.printer:
+            self.printer.runout_pause = self.runout.get()
 
     def set_layer_plan(self):
         layers = sorted({int(x) for x in re.findall(r"\d+", self.layers.get())})
@@ -1699,6 +1821,8 @@ class App:
         self.printer = Printer(ip, self.emit)
         self.diag = Diagnostics(self.printer, self.emit, self.ask)
         self.printer.error_hook = self.on_printer_error
+        self.printer.z_default = float(self.cfg.get("z_default", 0.0))
+        self.printer.runout_pause = bool(self.cfg.get("runout_pause", False))
         if self.layers.get().strip():
             self.set_layer_plan()
         self.printer.start()

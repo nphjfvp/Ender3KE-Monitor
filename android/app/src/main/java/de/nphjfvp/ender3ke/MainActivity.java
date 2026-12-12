@@ -7,6 +7,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.graphics.Color;
 import android.graphics.Insets;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -24,6 +25,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 
 import androidx.core.content.FileProvider;
 
@@ -67,10 +69,15 @@ public class MainActivity extends Activity {
         });
         web.addJavascriptInterface(new Bridge(), "Android");
         web.loadUrl("file:///android_asset/index.html");
-        setContentView(web);
+        // WebView ignoriert eigenes Padding – darum Rahmen drumherum, der den Platz der Systemleisten freihält
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.WHITE);
+        root.addView(web, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(root);
         if (Build.VERSION.SDK_INT >= 30) {
             // Ab Android 15 zeichnet die App unter Status- und Navigationsleiste: Platz freihalten
-            web.setOnApplyWindowInsetsListener((v, insets) -> {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
                 Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                 return WindowInsets.CONSUMED;
@@ -100,6 +107,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopService(new Intent(this, MonitorService.class));
         web.destroy();
         super.onDestroy();
     }
@@ -194,6 +202,14 @@ public class MainActivity extends Activity {
                 if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             });
+        }
+
+        /** Hintergrunddienst: hält App, CPU und WLAN wach, solange der Drucker überwacht wird. */
+        @JavascriptInterface
+        public void monitor(boolean on) {
+            Intent svc = new Intent(MainActivity.this, MonitorService.class);
+            if (on) startForegroundService(svc);
+            else stopService(svc);
         }
 
         @JavascriptInterface

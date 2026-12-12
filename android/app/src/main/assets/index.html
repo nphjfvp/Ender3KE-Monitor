@@ -9,7 +9,7 @@
           --blue:#1c7ed6; --ok:#2b8a3e; --warn:#b36b00; --bad:#c92a2a; }
   * { box-sizing: border-box; }
   html, body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  header { position:sticky; top:0; z-index:5; background:var(--card); border-bottom:1px solid var(--line); padding:10px 12px; display:flex; gap:8px; align-items:center; }
+  header { position:sticky; top:0; z-index:5; background:var(--card); border-bottom:1px solid var(--line); padding:max(10px, env(safe-area-inset-top)) 12px 10px; display:flex; gap:8px; align-items:center; }
   header input { flex:1; min-width:0; font-size:16px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; }
   button { font:inherit; border:0; border-radius:8px; padding:9px 14px; background:var(--ink); color:#fff; }
   button.sec { background:#e9ecef; color:var(--ink); }
@@ -79,11 +79,20 @@
   </section>
 
   <section class="tab" id="tab-fil">
+    <h3>Druck steuern</h3>
+    <div class="row"><button class="sec" id="pause">Pause</button><button id="resume">Weiter</button>
+      <button class="danger" id="stop">Stopp</button><button class="sec" id="restart">Neu starten</button></div>
+    <h3>Erste Schicht: Z-Offset (während des Drucks)</h3>
+    <div class="card">
+      <div class="row"><button class="sec" id="zUp">▲ höher 0,02</button><button class="sec" id="zDown">▼ tiefer 0,02</button><button id="zSave">Merken</button></div>
+      <p class="k" id="zState"></p>
+      <p class="k">Gemerkter Wert wird bei Schicht 1 jedes Drucks gesetzt. Verlauf der Auto-Kalibrierung unter „Mehr“.</p>
+    </div>
     <h3>Filament</h3>
     <div class="test"><button id="unload">⇡</button><div><b>Entladen</b><p>Heizt auf 220 °C und zieht das Filament zurück – Meldung, sobald es raus kann.</p></div></div>
     <div class="test"><button id="load">⇣</button><div><b>Laden</b><p>Neues Filament bis zum Extruder einstecken, dann hier: heizt und fördert 150 mm.</p></div></div>
-    <h3>Während des Drucks</h3>
-    <div class="row"><button class="sec" id="m600">Wechsel jetzt (M600)</button><button class="sec" id="pause">Pause</button><button id="resume">Weiter</button></div>
+    <div class="row"><button class="sec" id="m600">Wechsel jetzt (M600)</button></div>
+    <label class="chk card"><input type="checkbox" id="runout"> Meldet der Filamentsensor „leer“, pausiert die App den Druck selbst (zusätzlich zur Firmware)</label>
     <h3>Mehrfarbig nach Schichtplan</h3>
     <div class="card">
       <div class="row"><input id="layers" inputmode="numeric" placeholder="z. B. 12, 30" style="flex:1;font-size:16px;padding:8px 10px;border:1px solid var(--line);border-radius:8px"><button id="setLayers">Übernehmen</button></div>
@@ -106,6 +115,8 @@
     <div class="list" id="stats"></div>
     <h3>Letzte Fehler-Analysen</h3>
     <div class="list" id="snaps"></div>
+    <h3>Z-Kalibrierung (autoLevelResult)</h3>
+    <div class="list" id="zlog"></div>
     <h3>Diagnose-Ergebnisse</h3>
     <div class="list" id="diagres"></div>
     <div class="row"><button class="sec" id="copyLog">Protokoll kopieren</button><button class="sec" id="clearData">Gespeicherte Daten löschen</button></div>
@@ -115,7 +126,7 @@
 <nav>
   <button data-tab="live" class="active">Live</button>
   <button data-tab="diag">Diagnose</button>
-  <button data-tab="fil">Filament</button>
+  <button data-tab="fil">Druck</button>
   <button data-tab="values">Werte</button>
   <button data-tab="more">Mehr</button>
 </nav>
