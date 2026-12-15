@@ -43,6 +43,9 @@ unter *Dokumente* legen, nicht unter *Programme*.
 * **Druck:** Pause/Weiter/Stopp, letzte Datei neu starten, Z-Offset der ersten Schicht live in 0,02-mm-Schritten
   korrigieren und merken, Verlauf der Auto-Kalibrierung (`autoLevelResult`) mit Ausreißer-Warnung,
   optional Pause bei Filamentsensor-Meldung
+* **Tempo & Nachtmodus:** Druckgeschwindigkeit genau in Prozent setzen (`M220`, 10–300 %); Nachtmodus von Hand oder
+  nach Uhrzeit (z. B. 22–7 Uhr) mit weniger Tempo, sanfterer Beschleunigung (`SET_VELOCITY_LIMIT`), gedeckeltem
+  Bauteillüfter und Licht aus – Slicer-Werte pro Schicht werden alle paar Sekunden wieder heruntergesetzt
 * **Android im Hintergrund:** Vordergrunddienst hält die Verbindung, Fehler kommen als Benachrichtigung
 * **Nur Windows:** Log-Export/klippy.log analysieren, HTML-Prüfbericht, Moonraker-Funktionen (nach Root)
 

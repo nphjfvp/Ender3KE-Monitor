@@ -30,7 +30,7 @@
   #log div { padding:1px 0; white-space:pre-wrap; word-break:break-word; }
   .l-error, .l-alarm { color:var(--bad); font-weight:700; } .l-alarm { background:#fff0f0; }
   .l-warn { color:var(--warn); } .l-dim { color:#98a1a9; } .l-push { color:var(--ok); font-weight:700; }
-  .row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:8px 0 4px; }
+  .row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin:8px 0 4px; }
   h3 { font-size:14px; margin:14px 2px 6px; color:var(--mute); text-transform:uppercase; letter-spacing:.04em; }
   .test { display:flex; gap:10px; align-items:flex-start; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; }
   .test button { flex:0 0 auto; min-width:44px; } .test p { margin:0; font-size:13px; color:var(--mute); } .test b { display:block; font-size:15px; color:var(--ink); }
@@ -82,6 +82,24 @@
     <h3>Druck steuern</h3>
     <div class="row"><button class="sec" id="pause">Pause</button><button id="resume">Weiter</button>
       <button class="danger" id="stop">Stopp</button><button class="sec" id="restart">Neu starten</button></div>
+    <h3>Geschwindigkeit</h3>
+    <div class="card">
+      <div class="row"><button class="sec" id="sm10">−10</button><button class="sec" id="sm5">−5</button>
+        <input id="speed" inputmode="numeric" value="100" style="width:64px;font-size:16px;padding:8px;border:1px solid var(--line);border-radius:8px;text-align:center">
+        <button class="sec" id="sp5">+5</button><button class="sec" id="sp10">+10</button><button id="sset">Setzen</button></div>
+      <p class="k" id="speedInfo">Drucker meldet: –</p>
+    </div>
+    <h3>Nachtmodus – leiser drucken</h3>
+    <div class="card">
+      <label class="chk"><input type="checkbox" id="n_auto"> automatisch von <input id="n_von" style="width:60px"> bis <input id="n_bis" style="width:60px"></label>
+      <div class="row"><span class="k">Tempo %</span><input id="n_tempo" inputmode="numeric" style="width:64px"></div>
+      <div class="row"><span class="k">Beschleunigung mm/s² (ab Werk 5000)</span><input id="n_beschl" inputmode="numeric" style="width:64px"></div>
+      <div class="row"><span class="k">Bauteillüfter höchstens %</span><input id="n_luefter" inputmode="numeric" style="width:64px"></div>
+      <label class="chk"><input type="checkbox" id="n_licht"> Druckerlicht aus</label>
+      <div class="row"><button id="n_save">Speichern</button><button class="sec" id="n_on">Jetzt Nacht</button><button class="sec" id="n_off">Jetzt Tag</button><button class="sec" id="n_clock">Uhrzeit</button></div>
+      <p class="k" id="nightInfo"></p>
+      <p class="k">Leiser wird es vor allem durch weniger Beschleunigung und den gedeckelten Lüfter. Der Slicer setzt beides pro Schicht neu – die App drückt es im Nachtmodus alle paar Sekunden wieder herunter. Nachts dauert der Druck länger.</p>
+    </div>
     <h3>Erste Schicht: Z-Offset (während des Drucks)</h3>
     <div class="card">
       <div class="row"><button class="sec" id="zUp">▲ höher 0,02</button><button class="sec" id="zDown">▼ tiefer 0,02</button><button id="zSave">Merken</button></div>

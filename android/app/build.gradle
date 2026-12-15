@@ -3,7 +3,7 @@ plugins {
 }
 
 // Version kommt beim Release aus desktop/ender3ke_monitor.py (VERSION), versionCode aus der Build-Nummer
-def appVersionName = project.findProperty("appVersionName") ?: "2.8"
+def appVersionName = project.findProperty("appVersionName") ?: "2.9"
 def appVersionCode = (project.findProperty("appVersionCode") ?: "1").toInteger()
 def ksPass = System.getenv("KS_PASS") ?: "ender3ke-monitor"
 

@@ -40,7 +40,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import websocket  # pip install websocket-client
 
-VERSION = "2.8"  # erhöhen + auf main pushen = neues Release (siehe README)
+VERSION = "2.9"  # erhöhen + auf main pushen = neues Release (siehe README)
 REPO = "nphjfvp/ender3ke-monitor"
 LOGDIR = Path("logs")
 CONFIG = Path("einstellungen.json")
@@ -49,6 +49,13 @@ DIAGFILE = LOGDIR / "diagnose_historie.json"
 ZFILE = LOGDIR / "z_offset_verlauf.json"
 GCODE_DIR = "/usr/data/printer_data/gcodes/"  # virtual_sdcard-Pfad laut KE-Konfiguration
 Z_LIMIT = 0.5  # mm – größere Korrekturen sind fast sicher ein Tippfehler
+# Nachtmodus: leiser durch weniger Tempo, sanftere Beschleunigung, gedeckelten Bauteillüfter, Licht aus
+NIGHT_DEFAULT = {"auto": True, "von": "22:00", "bis": "07:00", "tempo": 70, "beschl": 2000, "luefter": 70, "licht_aus": True}
+
+
+def in_window(hm, start, end):
+    """'23:10' im Fenster '22:00'-'07:00'? Fenster dürfen über Mitternacht gehen."""
+    return start <= hm < end if start <= end else (hm >= start or hm < end)
 TEMPS = [("nozzleTemp", "targetNozzleTemp", "Düse"), ("bedTemp0", "targetBedTemp0", "Bett")]
 
 # ---------------------------------------------------------------------------
@@ -359,6 +366,12 @@ class Printer:
         self.z_default = 0.0        # gemerkter Z-Offset, wird bei Schicht 1 jedes Drucks gesetzt
         self.z_applied = False
         self.runout_pause = False   # bei Filamentsensor-Meldung selbst pausieren
+        self.night_cfg = dict(NIGHT_DEFAULT)
+        self.night_manual = None    # None = nach Uhrzeit, True/False = von Hand
+        self.night_on = None        # zuletzt angewendeter Modus in diesem Druck (None = noch keiner)
+        self.day = {}               # Werte des Druckers vor dem Nachtmodus
+        self.light_was_on = None
+        self.last_enforce = 0.0
         self.lock = threading.Lock()
 
     # ---------- Creality-WebSocket (Port 9999) ----------
@@ -398,6 +411,10 @@ class Printer:
                 found = self.detector.tick(time.time(), self.state)
             for level, text in found:
                 self.emit(level, text)
+            try:
+                self.night_tick()
+            except Exception as e:  # Nachtmodus darf die Überwachung nie stoppen
+                self.emit("warn", f"Nachtmodus: {e}")
             gap = time.time() - self.last_msg
             if self.connected and gap > 30 and not self.in_gap:
                 self.in_gap = True
@@ -446,6 +463,7 @@ class Printer:
         if new_state == 1 and old_state not in (None, 1):
             self.attempt_start = t
             self.z_applied = False
+            self.night_on = None    # Modus für den neuen Druck neu setzen
             self.emit("info", "Druckstart erkannt – Ablauf wird mitgeschnitten")
             lim, cur = warm_limit(), num(self.state.get("nozzleTemp"))
             if lim and cur is not None and cur > lim["duese"]:
@@ -614,6 +632,67 @@ class Printer:
             if a and a.get("position"):
                 return a
         return None
+
+    # ---------- Geschwindigkeit & Nachtmodus ----------
+    def set_speed(self, pct):
+        pct = max(10, min(300, int(pct)))
+        self.send_gcode(f"M220 S{pct}")
+        return pct
+
+    def set_light(self, on):
+        if self.ws and self.ws.sock and self.ws.sock.connected:
+            self.ws.send(json.dumps({"method": "set", "params": {"lightSw": 1 if on else 0}}))
+
+    def night_wanted(self):
+        if self.night_manual is not None:
+            return self.night_manual
+        c = self.night_cfg
+        return bool(c.get("auto")) and in_window(datetime.now().strftime("%H:%M"), c["von"], c["bis"])
+
+    def apply_mode(self, night):
+        c = self.night_cfg
+        if night:
+            if not self.day:  # Tageswerte nur einmal merken, bevor wir sie ändern
+                self.day = {"tempo": int(num(self.state.get("curFeedratePct")) or 100),
+                            "beschl": int(num(self.state.get("accelerationLimits")) or 5000)}
+            self.send_gcode(f"M220 S{c['tempo']}", quiet=True)
+            self.send_gcode(f"SET_VELOCITY_LIMIT ACCEL={c['beschl']}", quiet=True)
+            if c.get("licht_aus") and self.state.get("lightSw") == 1:
+                self.light_was_on = True
+                self.set_light(False)
+            self.emit("push", f"Nachtmodus an: Tempo {c['tempo']} %, Beschleunigung {c['beschl']} mm/s², "
+                              f"Bauteillüfter max. {c['luefter']} %" + (", Licht aus" if c.get("licht_aus") else ""))
+        else:
+            day = self.day or {"tempo": 100, "beschl": 5000}
+            self.send_gcode(f"M220 S{day['tempo']}", quiet=True)
+            self.send_gcode(f"SET_VELOCITY_LIMIT ACCEL={day['beschl']}", quiet=True)
+            if self.light_was_on:
+                self.set_light(True)
+                self.light_was_on = None
+            if self.night_on:  # nur melden, wenn vorher wirklich Nacht war
+                self.emit("push", f"Nachtmodus aus: wieder Tempo {day['tempo']} %, Beschleunigung {day['beschl']} mm/s²")
+            self.day = {}
+        self.night_on = night
+
+    def night_tick(self):
+        """Alle 2 s: Modus nach Uhrzeit/Hand setzen und gegen Slicer-Befehle durchsetzen (die setzen Lüfter und
+        Beschleunigung pro Schicht neu)."""
+        if self.state.get("state") != 1:
+            return
+        want = self.night_wanted()
+        if want != self.night_on and (want or self.night_on is not None):
+            self.apply_mode(want)
+        if not self.night_on or time.time() - self.last_enforce < 5:
+            return
+        c = self.night_cfg
+        fan = num(self.state.get("modelFanPct"))
+        accel = num(self.state.get("accelerationLimits"))
+        if fan is not None and fan > c["luefter"] + 1:
+            self.send_gcode(f"M106 S{round(c['luefter'] * 2.55)}", quiet=True)
+            self.last_enforce = time.time()
+        if accel is not None and accel > c["beschl"]:
+            self.send_gcode(f"SET_VELOCITY_LIMIT ACCEL={c['beschl']}", quiet=True)
+            self.last_enforce = time.time()
 
     def send_gcode(self, cmd, quiet=False):
         if not quiet:
@@ -1390,6 +1469,7 @@ class App:
         self.build_live(nb)
         self.build_diag(nb)
         self.build_filament(nb)
+        self.build_speed(nb)
         self.build_values(nb)
         self.build_analysis(nb)
 
@@ -1561,6 +1641,89 @@ class App:
             "z. B. '12, 30' – bei Beginn dieser Schichten pausiert der Drucker zum Wechsel (M600), du bekommst einen "
             "Ton/Push. Filament wechseln, dann 'Weiter'.")).pack(side="left", padx=8)
 
+    def build_speed(self, nb):
+        tab = ttk.Frame(nb, padding=10)
+        nb.add(tab, text="Tempo & Nacht")
+        ttk.Label(tab, text="Geschwindigkeit (wirkt sofort, auch während des Drucks)",
+                  font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=6, sticky="w")
+        self.speed = tk.IntVar(value=100)
+        ttk.Button(tab, text="−10", width=5, command=lambda: self.speed_step(-10)).grid(row=1, column=0, pady=4)
+        ttk.Button(tab, text="−5", width=5, command=lambda: self.speed_step(-5)).grid(row=1, column=1)
+        ttk.Spinbox(tab, from_=10, to=300, increment=1, width=6, textvariable=self.speed).grid(row=1, column=2, padx=4)
+        ttk.Label(tab, text="%").grid(row=1, column=3, sticky="w")
+        ttk.Button(tab, text="+5", width=5, command=lambda: self.speed_step(5)).grid(row=1, column=4)
+        ttk.Button(tab, text="+10", width=5, command=lambda: self.speed_step(10)).grid(row=1, column=5)
+        ttk.Button(tab, text="Setzen", command=lambda: self.speed_step(0)).grid(row=1, column=6, padx=6)
+        self.speed_info = ttk.Label(tab, text="Drucker meldet: –", foreground="#666")
+        self.speed_info.grid(row=2, column=0, columnspan=8, sticky="w")
+
+        n = self.cfg.setdefault("nacht", dict(NIGHT_DEFAULT))
+        box = ttk.LabelFrame(tab, text="Nachtmodus – leiser drucken", padding=10)
+        box.grid(row=3, column=0, columnspan=8, sticky="we", pady=(16, 0))
+        self.nv = {k: tk.StringVar(value=str(n[k])) for k in ("von", "bis", "tempo", "beschl", "luefter")}
+        self.n_auto = tk.BooleanVar(value=n["auto"])
+        self.n_light = tk.BooleanVar(value=n["licht_aus"])
+        ttk.Checkbutton(box, text="Automatisch von", variable=self.n_auto).grid(row=0, column=0, sticky="w")
+        ttk.Entry(box, textvariable=self.nv["von"], width=6).grid(row=0, column=1)
+        ttk.Label(box, text="bis").grid(row=0, column=2, padx=4)
+        ttk.Entry(box, textvariable=self.nv["bis"], width=6).grid(row=0, column=3)
+        for r, (k, label, unit) in enumerate((("tempo", "Tempo", "% (Tag: 100 %)"),
+                                              ("beschl", "Beschleunigung", "mm/s² (Drucker ab Werk: 5000)"),
+                                              ("luefter", "Bauteillüfter höchstens", "%")), start=1):
+            ttk.Label(box, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            ttk.Entry(box, textvariable=self.nv[k], width=7).grid(row=r, column=1, sticky="w")
+            ttk.Label(box, text=unit, foreground="#666").grid(row=r, column=2, columnspan=3, sticky="w")
+        ttk.Checkbutton(box, text="Druckerlicht aus", variable=self.n_light).grid(row=4, column=0, sticky="w", pady=4)
+        bar = ttk.Frame(box)
+        bar.grid(row=5, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        ttk.Button(bar, text="Speichern", command=self.save_night).pack(side="left")
+        ttk.Button(bar, text="Jetzt Nacht", command=lambda: self.night_manual(True)).pack(side="left", padx=6)
+        ttk.Button(bar, text="Jetzt Tag", command=lambda: self.night_manual(False)).pack(side="left")
+        ttk.Button(bar, text="Nach Uhrzeit", command=lambda: self.night_manual(None)).pack(side="left", padx=6)
+        self.night_info = ttk.Label(box, text="", foreground="#666", wraplength=700)
+        self.night_info.grid(row=6, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        ttk.Label(tab, foreground="#666", wraplength=820, text=(
+            "Leiser wird es vor allem durch weniger Beschleunigung (das Bett ruckt weniger) und den gedeckelten "
+            "Lüfter. Der Slicer setzt Lüfter und Beschleunigung pro Schicht neu – die App drückt sie im Nachtmodus "
+            "alle paar Sekunden wieder herunter. Der Druck dauert nachts entsprechend länger.")).grid(
+            row=4, column=0, columnspan=8, sticky="w", pady=10)
+
+    def speed_step(self, delta):
+        try:
+            val = int(self.speed.get()) + delta
+        except (tk.TclError, ValueError):
+            return self.append("warn", "Geschwindigkeit: bitte eine Zahl eingeben")
+        if not self.printer:
+            return self.append("warn", "Erst verbinden")
+        self.speed.set(self.printer.set_speed(val))
+
+    def save_night(self):
+        try:
+            n = {"auto": self.n_auto.get(), "licht_aus": self.n_light.get(),
+                 "von": self.nv["von"].get().strip(), "bis": self.nv["bis"].get().strip(),
+                 "tempo": max(10, min(100, int(self.nv["tempo"].get()))),
+                 "beschl": max(500, min(5000, int(self.nv["beschl"].get()))),
+                 "luefter": max(0, min(100, int(self.nv["luefter"].get())))}
+        except ValueError:
+            return self.append("warn", "Nachtmodus: Tempo, Beschleunigung und Lüfter als ganze Zahlen eingeben")
+        if not all(re.fullmatch(r"[0-2]\d:[0-5]\d", n[k]) for k in ("von", "bis")):
+            return self.append("warn", "Nachtmodus: Uhrzeiten als HH:MM, z. B. 22:00")
+        self.cfg["nacht"] = n
+        save_json(CONFIG, self.cfg)
+        if self.printer:
+            self.printer.night_cfg = dict(n)
+            if self.printer.night_on:
+                self.printer.night_on = None  # neue Werte beim nächsten Takt anwenden
+        self.append("info", "Nachtmodus gespeichert")
+
+    def night_manual(self, value):
+        if not self.printer:
+            return self.append("warn", "Erst verbinden")
+        self.printer.night_manual = value
+        self.append("info", {True: "Nachtmodus von Hand an", False: "Nachtmodus von Hand aus",
+                             None: "Nachtmodus wieder nach Uhrzeit"}[value]
+                    + ("" if self.printer.state.get("state") == 1 else " – greift beim nächsten Druck"))
+
     def confirm_then(self, title, text, fn):
         if self.printer and messagebox.askyesno(title, text, parent=self.root):
             threading.Thread(target=fn, daemon=True).start()
@@ -1700,6 +1863,14 @@ class App:
                              foreground="#2b8a3e" if p.connected and not p.in_gap else "#c00000")
             self.vals["rate"].config(text=str(p.data_rate()))
             self.vals["mr"].config(text="ja" if p.moonraker else "nein")
+            st = p.state
+            self.speed_info.config(text=f"Drucker meldet: Tempo {st.get('curFeedratePct', '–')} %, Beschleunigung "
+                                        f"{st.get('accelerationLimits', '–')} mm/s², Bauteillüfter "
+                                        f"{st.get('modelFanPct', '–')} %, Licht {'an' if st.get('lightSw') == 1 else 'aus'}")
+            mode = "an" if p.night_on else "aus"
+            how = {None: "nach Uhrzeit", True: "von Hand an", False: "von Hand aus"}[p.night_manual]
+            self.night_info.config(text=f"Nachtmodus gerade {mode} ({how})"
+                                        + ("" if st.get("state") == 1 else " – wirkt nur während eines Drucks"))
             self.update_values()
         self.draw_chart()
         self.root.after(1000, self.tick)
@@ -1823,6 +1994,7 @@ class App:
         self.printer.error_hook = self.on_printer_error
         self.printer.z_default = float(self.cfg.get("z_default", 0.0))
         self.printer.runout_pause = bool(self.cfg.get("runout_pause", False))
+        self.printer.night_cfg = dict(self.cfg.get("nacht", NIGHT_DEFAULT))
         if self.layers.get().strip():
             self.set_layer_plan()
         self.printer.start()

@@ -19,6 +19,9 @@ const NOISY = /temp|time|progress|position|speed|flow|layer|length|pct|fan/i;
 const WATCH = /err|state|status|warn|fault|abnormal|fail|home|level|selftest/i;
 const GCODE_DIR = "/usr/data/printer_data/gcodes/";   // virtual_sdcard-Pfad laut KE-Konfiguration
 const Z_LIMIT = 0.5;                                   // mm – mehr ist fast sicher ein Tippfehler
+// Nachtmodus: leiser durch weniger Tempo, sanftere Beschleunigung, gedeckelten Bauteillüfter, Licht aus
+const NIGHT_DEFAULT = { auto: true, von: "22:00", bis: "07:00", tempo: 70, beschl: 2000, luefter: 70, licht_aus: true };
+const inWindow = (hm, a, b) => (a <= b ? a <= hm && hm < b : hm >= a || hm < b);   // Fenster über Mitternacht erlaubt
 const WIKI = c => `https://wiki.creality.com/en/ender-series/ender-3-v3-ke/troubleshooting/${c}-error-trouble-shooting`;
 
 // ---------------------------------------------------------------------------
@@ -124,7 +127,8 @@ class Printer {
     Object.assign(this, { ip, emit, state: {}, changed: {}, history: [], events: [], positions: [],
       detector: new Detector(), lastErr: [0, 0], errState: null, attemptStart: null, sessionErrors: [],
       running: true, connected: false, lastMsg: 0, msgTimes: [], inGap: false, gaps: [], ws: null,
-      errorHook: null, layerPlan: [], layerDone: new Set(), zDefault: 0, zApplied: false, runoutPause: false });
+      errorHook: null, layerPlan: [], layerDone: new Set(), zDefault: 0, zApplied: false, runoutPause: false,
+      nightCfg: { ...NIGHT_DEFAULT }, nightManual: null, nightOn: null, day: null, lightWasOn: false, lastEnforce: 0 });
     this.timer = setInterval(() => this.watchdog(), 2000);
   }
   connect() {
@@ -144,9 +148,43 @@ class Printer {
   stop() { this.running = false; clearInterval(this.timer); try { this.ws && this.ws.close(); } catch (e) { /* egal */ } }
   watchdog() {
     for (const [l, x] of this.detector.tick(nowS(), this.state)) this.emit(l, x);
+    try { this.nightTick(); } catch (e) { this.emit("warn", `Nachtmodus: ${e.message}`); }
     if (this.connected && nowS() - this.lastMsg > 30 && !this.inGap) {
       this.inGap = true; this.emit("alarm", "Seit 30 s keine Daten vom Drucker – WLAN-Aussetzer oder Drucker hängt");
     }
+  }
+  // ---------- Geschwindigkeit & Nachtmodus ----------
+  setSpeed(pct) { pct = Math.max(10, Math.min(300, Math.round(pct))); this.send(`M220 S${pct}`); return pct; }
+  setLight(on) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify({ method: "set", params: { lightSw: on ? 1 : 0 } })); }
+  nightWanted() {
+    if (this.nightManual !== null) return this.nightManual;
+    const c = this.nightCfg, hm = new Date().toTimeString().slice(0, 5);
+    return !!c.auto && inWindow(hm, c.von, c.bis);
+  }
+  applyMode(night) {
+    const c = this.nightCfg;
+    if (night) {
+      if (!this.day) this.day = { tempo: Math.round(num(this.state.curFeedratePct) || 100), beschl: Math.round(num(this.state.accelerationLimits) || 5000) };
+      this.send(`M220 S${c.tempo}`, true); this.send(`SET_VELOCITY_LIMIT ACCEL=${c.beschl}`, true);
+      if (c.licht_aus && this.state.lightSw === 1) { this.lightWasOn = true; this.setLight(false); }
+      this.emit("push", `Nachtmodus an: Tempo ${c.tempo} %, Beschleunigung ${c.beschl} mm/s², Bauteillüfter max. ${c.luefter} %${c.licht_aus ? ", Licht aus" : ""}`);
+    } else {
+      const d = this.day || { tempo: 100, beschl: 5000 };
+      this.send(`M220 S${d.tempo}`, true); this.send(`SET_VELOCITY_LIMIT ACCEL=${d.beschl}`, true);
+      if (this.lightWasOn) { this.setLight(true); this.lightWasOn = false; }
+      if (this.nightOn) this.emit("push", `Nachtmodus aus: wieder Tempo ${d.tempo} %, Beschleunigung ${d.beschl} mm/s²`);
+      this.day = null;
+    }
+    this.nightOn = night;
+  }
+  nightTick() {   // setzt den Modus und drückt Slicer-Werte (Lüfter/Beschleunigung pro Schicht) wieder herunter
+    if (this.state.state !== 1) return;
+    const want = this.nightWanted();
+    if (want !== this.nightOn && (want || this.nightOn !== null)) this.applyMode(want);
+    if (!this.nightOn || nowS() - this.lastEnforce < 5) return;
+    const c = this.nightCfg, fan = num(this.state.modelFanPct), accel = num(this.state.accelerationLimits);
+    if (fan !== null && fan > c.luefter + 1) { this.send(`M106 S${Math.round(c.luefter * 2.55)}`, true); this.lastEnforce = nowS(); }
+    if (accel !== null && accel > c.beschl) { this.send(`SET_VELOCITY_LIMIT ACCEL=${c.beschl}`, true); this.lastEnforce = nowS(); }
   }
   dataRate() { const t = nowS(); this.msgTimes = this.msgTimes.filter(x => t - x <= 60); return this.msgTimes.length; }
   send(cmd, quiet = false) {
@@ -182,7 +220,7 @@ class Printer {
     if (this.history.length > 6000) this.history.shift();
     const newState = s.state;
     if (newState === 1 && oldState !== undefined && oldState !== 1) {
-      this.attemptStart = t; this.zApplied = false; this.emit("info", "Druckstart erkannt – Ablauf wird mitgeschnitten");
+      this.attemptStart = t; this.zApplied = false; this.nightOn = null; this.emit("info", "Druckstart erkannt – Ablauf wird mitgeschnitten");
       const lim = warmLimit(), cur = num(s.nozzleTemp);
       if (lim && cur !== null && cur > lim.duese)
         this.emit("alarm", `Druckstart mit warmem Kopf: Düse ${cur.toFixed(0)} °C – im Wärme-Test ging die Z-Referenz erst unter ${lim.duese.toFixed(0)} °C wieder. 2194 ist wahrscheinlich.`);
@@ -619,6 +657,30 @@ const UI = {
     $("unload").onclick = () => this.runTest("Filament entladen", d => d.filament("entladen"), null);
     $("load").onclick = () => this.runTest("Filament laden", d => d.filament("laden"), null);
     this.zNow = load("cfg", {}).zDefault || 0; this.zLabel();
+    const speedStep = d => {
+      if (!this.printer) return this.emit("warn", "Erst verbinden");
+      const v = parseInt($("speed").value, 10); if (!Number.isFinite(v)) return this.emit("warn", "Geschwindigkeit: bitte eine Zahl eingeben");
+      $("speed").value = this.printer.setSpeed(v + d);
+    };
+    for (const [id, d] of [["sm10", -10], ["sm5", -5], ["sp5", 5], ["sp10", 10], ["sset", 0]]) $(id).onclick = () => speedStep(d);
+    const n = { ...NIGHT_DEFAULT, ...(load("cfg", {}).nacht || {}) };
+    for (const k of ["von", "bis", "tempo", "beschl", "luefter"]) $("n_" + k).value = n[k];
+    $("n_auto").checked = n.auto; $("n_licht").checked = n.licht_aus;
+    $("n_save").onclick = () => {
+      const v = { auto: $("n_auto").checked, licht_aus: $("n_licht").checked, von: $("n_von").value.trim(), bis: $("n_bis").value.trim(),
+        tempo: Math.max(10, Math.min(100, parseInt($("n_tempo").value, 10))), beschl: Math.max(500, Math.min(5000, parseInt($("n_beschl").value, 10))),
+        luefter: Math.max(0, Math.min(100, parseInt($("n_luefter").value, 10))) };
+      if (![v.tempo, v.beschl, v.luefter].every(Number.isFinite)) return this.emit("warn", "Nachtmodus: Tempo, Beschleunigung und Lüfter als ganze Zahlen eingeben");
+      if (![v.von, v.bis].every(x => /^[0-2]\d:[0-5]\d$/.test(x))) return this.emit("warn", "Nachtmodus: Uhrzeiten als HH:MM, z. B. 22:00");
+      save("cfg", { ...load("cfg", {}), nacht: v });
+      if (this.printer) { this.printer.nightCfg = { ...v }; if (this.printer.nightOn) this.printer.nightOn = null; }
+      this.emit("info", "Nachtmodus gespeichert");
+    };
+    for (const [id, val, txt] of [["n_on", true, "Nachtmodus von Hand an"], ["n_off", false, "Nachtmodus von Hand aus"], ["n_clock", null, "Nachtmodus wieder nach Uhrzeit"]])
+      $(id).onclick = () => {
+        if (!this.printer) return this.emit("warn", "Erst verbinden");
+        this.printer.nightManual = val; this.emit("info", txt + (this.printer.state.state === 1 ? "" : " – greift beim nächsten Druck"));
+      };
     $("zUp").onclick = () => this.babystep(+0.02); $("zDown").onclick = () => this.babystep(-0.02);
     $("zSave").onclick = () => {
       save("cfg", { ...load("cfg", {}), zDefault: this.zNow }); if (this.printer) this.printer.zDefault = this.zNow;
@@ -680,6 +742,7 @@ const UI = {
     this.printer = new Printer(ip, this.emit); this.diag = new Diag(this.printer, this.emit, (t, x) => this.ask(t, x));
     this.printer.errorHook = code => this.autoHeal(code);
     const cfg = load("cfg", {}); this.printer.zDefault = cfg.zDefault || 0; this.printer.runoutPause = !!cfg.runoutPause;
+    this.printer.nightCfg = { ...NIGHT_DEFAULT, ...(cfg.nacht || {}) };
     this.printer.layerPlan = this.layerPlan();
     this.printer.connect(); $("connect").textContent = "Trennen"; this.emit("info", `Verbinde mit ${ip} …`);
     if (Bridge && Bridge.monitor) Bridge.monitor(true);   // Hintergrunddienst: Überwachung läuft weiter, wenn die App zu ist
@@ -690,6 +753,9 @@ const UI = {
     if (p) {
       const live = p.connected && !p.inGap; this.setDot(live ? "verbunden" : "keine Daten", live ? "on" : "off");
       if ($("tab-values").classList.contains("active")) this.renderValues();
+      const st = p.state;
+      $("speedInfo").textContent = `Drucker meldet: Tempo ${st.curFeedratePct ?? "–"} %, Beschleunigung ${st.accelerationLimits ?? "–"} mm/s², Lüfter ${st.modelFanPct ?? "–"} %, Licht ${st.lightSw === 1 ? "an" : "aus"}`;
+      $("nightInfo").textContent = `Nachtmodus gerade ${p.nightOn ? "an" : "aus"} (${p.nightManual === null ? "nach Uhrzeit" : p.nightManual ? "von Hand an" : "von Hand aus"})${st.state === 1 ? "" : " – wirkt nur während eines Drucks"}`;
     }
     if ($("tab-live").classList.contains("active")) this.drawChart();
   },
