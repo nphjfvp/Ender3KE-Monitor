@@ -155,6 +155,7 @@ class Printer {
   }
   // ---------- Geschwindigkeit & Nachtmodus ----------
   setSpeed(pct) { pct = Math.max(10, Math.min(300, Math.round(pct))); this.send(`M220 S${pct}`); return pct; }
+  setMaxSpeed(mms) { mms = Math.max(20, Math.min(500, Math.round(mms))); this.send(`SET_VELOCITY_LIMIT VELOCITY=${mms}`); return mms; }   // gilt bis zum Neustart
   setLight(on) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify({ method: "set", params: { lightSw: on ? 1 : 0 } })); }
   nightWanted() {
     if (this.nightManual !== null) return this.nightManual;
@@ -662,6 +663,11 @@ const UI = {
       const v = parseInt($("speed").value, 10); if (!Number.isFinite(v)) return this.emit("warn", "Geschwindigkeit: bitte eine Zahl eingeben");
       $("speed").value = this.printer.setSpeed(v + d);
     };
+    $("vset").onclick = () => {
+      if (!this.printer) return this.emit("warn", "Erst verbinden");
+      const v = parseInt($("vmax").value, 10); if (!Number.isFinite(v)) return this.emit("warn", "Höchstgeschwindigkeit: bitte eine Zahl eingeben");
+      $("vmax").value = this.printer.setMaxSpeed(v);
+    };
     for (const [id, d] of [["sm10", -10], ["sm5", -5], ["sp5", 5], ["sp10", 10], ["sset", 0]]) $(id).onclick = () => speedStep(d);
     const n = { ...NIGHT_DEFAULT, ...(load("cfg", {}).nacht || {}) };
     for (const k of ["von", "bis", "tempo", "beschl", "luefter"]) $("n_" + k).value = n[k];
@@ -755,6 +761,9 @@ const UI = {
       if ($("tab-values").classList.contains("active")) this.renderValues();
       const st = p.state;
       $("speedInfo").textContent = `Drucker meldet: Tempo ${st.curFeedratePct ?? "–"} %, Beschleunigung ${st.accelerationLimits ?? "–"} mm/s², Lüfter ${st.modelFanPct ?? "–"} %, Licht ${st.lightSw === 1 ? "an" : "aus"}`;
+      const f = (v, nd = 0) => (Number.isFinite(parseFloat(v)) ? parseFloat(v).toFixed(nd) : "–");
+      $("mmsInfo").textContent = `Kopf gerade: ${f(st.realTimeSpeed)} mm/s`;
+      $("mmsMore").textContent = `Fluss ${f(st.realTimeFlow, 1)} mm³/s · Höchstgrenze ${f(st.velocityLimits)} mm/s`;
       $("nightInfo").textContent = `Nachtmodus gerade ${p.nightOn ? "an" : "aus"} (${p.nightManual === null ? "nach Uhrzeit" : p.nightManual ? "von Hand an" : "von Hand aus"})${st.state === 1 ? "" : " – wirkt nur während eines Drucks"}`;
     }
     if ($("tab-live").classList.contains("active")) this.drawChart();

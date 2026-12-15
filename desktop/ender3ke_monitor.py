@@ -40,7 +40,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import websocket  # pip install websocket-client
 
-VERSION = "2.9"  # erhöhen + auf main pushen = neues Release (siehe README)
+VERSION = "2.10"  # erhöhen + auf main pushen = neues Release (siehe README)
 REPO = "nphjfvp/ender3ke-monitor"
 LOGDIR = Path("logs")
 CONFIG = Path("einstellungen.json")
@@ -51,6 +51,13 @@ GCODE_DIR = "/usr/data/printer_data/gcodes/"  # virtual_sdcard-Pfad laut KE-Konf
 Z_LIMIT = 0.5  # mm – größere Korrekturen sind fast sicher ein Tippfehler
 # Nachtmodus: leiser durch weniger Tempo, sanftere Beschleunigung, gedeckelten Bauteillüfter, Licht aus
 NIGHT_DEFAULT = {"auto": True, "von": "22:00", "bis": "07:00", "tempo": 70, "beschl": 2000, "luefter": 70, "licht_aus": True}
+
+
+def num_txt(v, nd=0):   # '100.000000' -> '100'; fehlt der Wert -> '–'
+    try:
+        return f"{float(v):.{nd}f}"
+    except (TypeError, ValueError):
+        return "–"
 
 
 def in_window(hm, start, end):
@@ -638,6 +645,11 @@ class Printer:
         pct = max(10, min(300, int(pct)))
         self.send_gcode(f"M220 S{pct}")
         return pct
+
+    def set_max_speed(self, mms):   # harte Obergrenze in mm/s, gilt für alle Bewegungen bis zum Neustart
+        mms = max(20, min(500, int(mms)))
+        self.send_gcode(f"SET_VELOCITY_LIMIT VELOCITY={mms}")
+        return mms
 
     def set_light(self, on):
         if self.ws and self.ws.sock and self.ws.sock.connected:
@@ -1656,10 +1668,20 @@ class App:
         ttk.Button(tab, text="Setzen", command=lambda: self.speed_step(0)).grid(row=1, column=6, padx=6)
         self.speed_info = ttk.Label(tab, text="Drucker meldet: –", foreground="#666")
         self.speed_info.grid(row=2, column=0, columnspan=8, sticky="w")
+        self.mms_info = ttk.Label(tab, text="Kopf gerade: – mm/s", font=("Segoe UI", 11, "bold"))
+        self.mms_info.grid(row=3, column=0, columnspan=8, sticky="w", pady=(6, 0))
+        lim = ttk.Frame(tab)
+        lim.grid(row=4, column=0, columnspan=8, sticky="w", pady=4)
+        ttk.Label(lim, text="Höchstgeschwindigkeit").pack(side="left")
+        self.max_speed = tk.IntVar(value=500)
+        ttk.Spinbox(lim, from_=20, to=500, increment=10, width=6, textvariable=self.max_speed).pack(side="left", padx=4)
+        ttk.Label(lim, text="mm/s").pack(side="left")
+        ttk.Button(lim, text="Begrenzen", command=self.max_speed_set).pack(side="left", padx=6)
+        ttk.Label(lim, text="(ab Werk 500 – schnellere Stellen im Druck werden darauf gekappt)", foreground="#666").pack(side="left")
 
         n = self.cfg.setdefault("nacht", dict(NIGHT_DEFAULT))
         box = ttk.LabelFrame(tab, text="Nachtmodus – leiser drucken", padding=10)
-        box.grid(row=3, column=0, columnspan=8, sticky="we", pady=(16, 0))
+        box.grid(row=5, column=0, columnspan=8, sticky="we", pady=(16, 0))
         self.nv = {k: tk.StringVar(value=str(n[k])) for k in ("von", "bis", "tempo", "beschl", "luefter")}
         self.n_auto = tk.BooleanVar(value=n["auto"])
         self.n_light = tk.BooleanVar(value=n["licht_aus"])
@@ -1686,7 +1708,16 @@ class App:
             "Leiser wird es vor allem durch weniger Beschleunigung (das Bett ruckt weniger) und den gedeckelten "
             "Lüfter. Der Slicer setzt Lüfter und Beschleunigung pro Schicht neu – die App drückt sie im Nachtmodus "
             "alle paar Sekunden wieder herunter. Der Druck dauert nachts entsprechend länger.")).grid(
-            row=4, column=0, columnspan=8, sticky="w", pady=10)
+            row=6, column=0, columnspan=8, sticky="w", pady=10)
+
+    def max_speed_set(self):
+        try:
+            val = int(self.max_speed.get())
+        except (tk.TclError, ValueError):
+            return self.append("warn", "Höchstgeschwindigkeit: bitte eine Zahl eingeben")
+        if not self.printer:
+            return self.append("warn", "Erst verbinden")
+        self.max_speed.set(self.printer.set_max_speed(val))
 
     def speed_step(self, delta):
         try:
@@ -1867,6 +1898,9 @@ class App:
             self.speed_info.config(text=f"Drucker meldet: Tempo {st.get('curFeedratePct', '–')} %, Beschleunigung "
                                         f"{st.get('accelerationLimits', '–')} mm/s², Bauteillüfter "
                                         f"{st.get('modelFanPct', '–')} %, Licht {'an' if st.get('lightSw') == 1 else 'aus'}")
+            self.mms_info.config(text=f"Kopf gerade: {num_txt(st.get('realTimeSpeed'))} mm/s  ·  Fluss "
+                                      f"{num_txt(st.get('realTimeFlow'), 1)} mm³/s  ·  Höchstgrenze "
+                                      f"{num_txt(st.get('velocityLimits'))} mm/s")
             mode = "an" if p.night_on else "aus"
             how = {None: "nach Uhrzeit", True: "von Hand an", False: "von Hand aus"}[p.night_manual]
             self.night_info.config(text=f"Nachtmodus gerade {mode} ({how})"
