@@ -71,7 +71,7 @@ public class MainActivity extends Activity {
         web.loadUrl("file:///android_asset/index.html");
         // WebView ignoriert eigenes Padding – darum Rahmen drumherum, der den Platz der Systemleisten freihält
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.WHITE);
+        root.setBackgroundColor(Color.rgb(15, 19, 23));   // dunkles Grundthema der Oberfläche
         root.addView(web, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(root);
@@ -82,9 +82,10 @@ public class MainActivity extends Activity {
                 v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                 return WindowInsets.CONSUMED;
             });
+            // helle Symbole (Standard) auf dunklem Grund
             int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                     | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-            getWindow().getInsetsController().setSystemBarsAppearance(light, light);  // dunkle Symbole auf hellem Grund
+            getWindow().getInsetsController().setSystemBarsAppearance(0, light);
         }
 
         NotificationChannel ch = new NotificationChannel(CHANNEL, "Druckerfehler und Alarme",

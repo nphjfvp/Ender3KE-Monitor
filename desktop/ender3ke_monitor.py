@@ -40,7 +40,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import websocket  # pip install websocket-client
 
-VERSION = "2.10"  # erhöhen + auf main pushen = neues Release (siehe README)
+VERSION = "2.11"  # erhöhen + auf main pushen = neues Release (siehe README)
 REPO = "nphjfvp/ender3ke-monitor"
 LOGDIR = Path("logs")
 CONFIG = Path("einstellungen.json")

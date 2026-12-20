@@ -220,6 +220,9 @@ class Printer {
     this.history.push([t, num(s.nozzleTemp), num(s.targetNozzleTemp), num(s.bedTemp0), num(s.targetBedTemp0), s.state]);
     if (this.history.length > 6000) this.history.shift();
     const newState = s.state;
+    if (oldState === 1 && newState !== 1 && newState !== undefined && newState !== 3 && !reported
+        && load("cfg", {}).notifyDone !== false)
+      this.emit("push", `Druck beendet (${stateText(newState)}): ${String(s.printFileName || "").split("/").pop() || "ohne Datei"} – ${s.printProgress ?? "?"} %`);
     if (newState === 1 && oldState !== undefined && oldState !== 1) {
       this.attemptStart = t; this.zApplied = false; this.nightOn = null; this.emit("info", "Druckstart erkannt – Ablauf wird mitgeschnitten");
       const lim = warmLimit(), cur = num(s.nozzleTemp);
@@ -640,8 +643,9 @@ class Diag {
 // ---------------------------------------------------------------------------
 const UI = {
   printer: null, diag: null, running: null, logLines: [], lastNotify: 0, statusQueued: false,
+  camState: { still: false, torch: false, timer: null, objUrl: null }, gcodeHist: [],
   init() {
-    $("ip").value = load("cfg", {}).ip || "";
+    this.initProfiles();
     $("ver").textContent = APP_VERSION;
     $("connect").onclick = () => this.toggle();
     document.querySelectorAll("nav button").forEach(b => b.onclick = () => this.showTab(b.dataset.tab));
@@ -652,7 +656,36 @@ const UI = {
     $("clearData").onclick = async () => {
       if (await this.ask("Daten löschen", "Statistik, Fehler-Analysen und Diagnose-Ergebnisse löschen?")) { ["stats", "snaps", "diag", "zlog"].forEach(k => localStorage.removeItem(k)); this.renderMore(); }
     };
-    this.buildTests(); this.renderStatus({}); this.renderMore();
+    this.buildTests(); this.renderStatus({}); this.renderMore(); this.renderProfiles();
+    // Kamera
+    const cfg0 = load("cfg", {});
+    this.camState.still = !!cfg0.camStill;
+    $("camStill").textContent = $("camBigStill").textContent = this.camState.still ? "Stream" : "Einzelframes";
+    if (cfg0.camEvery) $("camEvery").value = String(cfg0.camEvery);
+    $("camReload").onclick = () => this.applyCam();
+    $("camStill").onclick = () => this.toggleStill();
+    $("camBigStill").onclick = () => this.toggleStill();
+    $("camTorch").onclick = () => this.camTorch();
+    $("camBigTorch").onclick = () => this.camTorch();
+    $("camFS").onclick = () => this.camFullscreen(true);
+    $("camBigClose").onclick = () => this.camFullscreen(false);
+    $("camEvery").onchange = () => { save("cfg", { ...load("cfg", {}), camEvery: parseInt($("camEvery").value, 10) }); if (this.camState.still) { this.stopStillTimer(); this.camStillTick(); } };
+    this.applyCam();
+    // Optionen
+    $("notifyDone").checked = load("cfg", {}).notifyDone !== false;
+    $("notifyDone").onchange = () => save("cfg", { ...load("cfg", {}), notifyDone: $("notifyDone").checked });
+    $("keepOn").checked = !!load("cfg", {}).keepOn;
+    $("keepOn").onchange = () => { save("cfg", { ...load("cfg", {}), keepOn: $("keepOn").checked }); if (Bridge && Bridge.keepScreenOn) Bridge.keepScreenOn($("keepOn").checked); };
+    if (load("cfg", {}).keepOn && Bridge && Bridge.keepScreenOn) Bridge.keepScreenOn(true);
+    // G-Code-Konsole
+    this.gcodeHist = load("cfg", {}).gcodeHist || [];
+    this.renderGcodeHist();
+    $("gcodeSend").onclick = () => this.sendGcode();
+    $("gcode").addEventListener("keydown", e => { if (e.key === "Enter") this.sendGcode(); });
+    // Vorheizen
+    for (const [id, cmds] of Object.entries({ ph_pla: ["M140 S60", "M104 S200"], ph_petg: ["M140 S70", "M104 S240"],
+                                             ph_abs: ["M140 S100", "M104 S240"], ph_off: ["M104 S0", "M140 S0"] }))
+      $(id).onclick = () => { if (!this.printer) return this.emit("warn", "Erst verbinden"); cmds.forEach(c => this.printer.send(c)); };
     $("autoHeal").checked = !!load("cfg", {}).autoHeal;
     $("autoHeal").onchange = () => save("cfg", { ...load("cfg", {}), autoHeal: $("autoHeal").checked });
     $("unload").onclick = () => this.runTest("Filament entladen", d => d.filament("entladen"), null);
@@ -734,8 +767,9 @@ const UI = {
   showTab(name) {
     document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + name));
     document.querySelectorAll("nav button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
-    if (name === "more") this.renderMore();
+    if (name === "more") { this.renderMore(); this.renderProfiles(); }
     if (name === "live") this.drawChart();
+    if (name === "cam") this.applyCam();
   },
   toggle() {
     if (this.printer) {
@@ -792,21 +826,21 @@ const UI = {
     if (!w) return;
     cv.width = w * dpr; cv.height = h * dpr; const c = cv.getContext("2d"); c.scale(dpr, dpr); c.clearRect(0, 0, w, h);
     const now = nowS(), span = 600, pts = this.printer ? this.printer.history.filter(x => now - x[0] <= span) : [];
-    c.font = "11px system-ui"; c.fillStyle = "#98a1a9";
+    c.font = "11px system-ui"; c.fillStyle = "#8b98a5";
     if (pts.length < 2) { c.textAlign = "center"; c.fillText("Temperaturverlauf erscheint nach dem Verbinden", w / 2, h / 2); return; }
     const vals = pts.flatMap(x => x.slice(1, 5)).filter(v => v !== null), ymax = Math.max(60, Math.max(...vals) + 15);
     const L = 34, R = 8, T = 8, B = 18, X = t => L + (w - L - R) * (1 - (now - t) / span), Y = v => h - B - (h - T - B) * v / ymax;
-    c.textAlign = "right"; c.strokeStyle = "#eef0f2"; c.lineWidth = 1;
+    c.textAlign = "right"; c.strokeStyle = "#2b3440"; c.lineWidth = 1;
     for (let v = 0; v <= ymax; v += ymax > 150 ? 50 : 20) { c.beginPath(); c.moveTo(L, Y(v)); c.lineTo(w - R, Y(v)); c.stroke(); c.fillText(v + "°", L - 4, Y(v) + 4); }
     c.textAlign = "center"; for (let m = 0; m <= 10; m += 5) c.fillText(m ? `-${m} min` : "jetzt", Math.min(X(now - m * 60), w - 16), h - 4);
-    for (const [idx, color, dash] of [[1, "#d9480f", false], [2, "#d9480f", true], [3, "#1c7ed6", false], [4, "#1c7ed6", true]]) {
+    for (const [idx, color, dash] of [[1, "#ff7a45", false], [2, "#ff7a45", true], [3, "#4dabf7", false], [4, "#4dabf7", true]]) {
       c.beginPath(); c.setLineDash(dash ? [4, 3] : []); c.strokeStyle = color; c.lineWidth = dash ? 1 : 2; let started = false;
       for (const x of pts) { if (x[idx] === null) continue; const px = X(x[0]), py = Y(x[idx]); started ? c.lineTo(px, py) : c.moveTo(px, py); started = true; }
       c.stroke();
     }
     c.setLineDash([]); const last = pts[pts.length - 1]; c.textAlign = "left"; c.font = "bold 12px system-ui";
-    c.fillStyle = "#d9480f"; c.fillText(`Düse ${(last[1] || 0).toFixed(1)} °C`, L + 6, T + 12);
-    c.fillStyle = "#1c7ed6"; c.fillText(`Bett ${(last[3] || 0).toFixed(1)} °C`, L + 120, T + 12);
+    c.fillStyle = "#ff7a45"; c.fillText(`Düse ${(last[1] || 0).toFixed(1)} °C`, L + 6, T + 12);
+    c.fillStyle = "#4dabf7"; c.fillText(`Bett ${(last[3] || 0).toFixed(1)} °C`, L + 120, T + 12);
   },
   renderValues() {
     const p = this.printer, now = nowS(), tb = $("values"); tb.innerHTML = "";
@@ -887,6 +921,180 @@ const UI = {
     fill("diagres", Object.entries(load("diag", {})).map(([k, runs]) => {
       const r = runs[runs.length - 1]; return `${k} (${runs.length} Läufe) – ${r.zeit}\n${r.befund || r.ergebnis || JSON.stringify(r)}`;
     }));
+  },
+  // -------------------------------------------------------------------------
+  // Verbindungsprofile (Drucker-IP + Kamera pro Profil: Lokal / Unterwegs …)
+  // -------------------------------------------------------------------------
+  curProfile() { const c = load("cfg", {}); return (c.profiles || [])[c.activeIdx || 0] || null; },
+  initProfiles() {
+    let c = load("cfg", {});
+    if (!Array.isArray(c.profiles) || !c.profiles.length) {
+      c.profiles = [{ name: "Lokal", ip: c.ip || "", cam: c.cam || "" }];
+      c.activeIdx = 0; save("cfg", c);
+    }
+    if (!Number.isInteger(c.activeIdx) || c.activeIdx >= c.profiles.length) { c.activeIdx = 0; save("cfg", c); }
+    this.fillProfileSelect();
+    $("ip").value = this.curProfile().ip || "";
+  },
+  fillProfileSelect() {
+    const c = load("cfg", {}), sel = $("profile");
+    sel.innerHTML = "";
+    (c.profiles || []).forEach((p, i) => {
+      const o = document.createElement("option");
+      o.value = i; o.textContent = p.name || `Profil ${i + 1}`;
+      sel.appendChild(o);
+    });
+    sel.value = c.activeIdx || 0;
+    sel.onchange = () => this.switchProfile(+sel.value);
+  },
+  switchProfile(i) {
+    const c = load("cfg", {}); c.activeIdx = i; save("cfg", c);
+    const p = this.curProfile() || {};
+    $("ip").value = p.ip || "";
+    const wasOn = !!this.printer, ip = (p.ip || "").trim();
+    if (wasOn) {   // mit dem neuen Profil automatisch neu verbinden
+      this.abortTest(); this.printer.stop(); this.printer = this.diag = null;
+      $("connect").textContent = "Verbinden"; this.setDot("getrennt", "");
+      if (ip) this.toggle();
+    }
+    this.applyCam();
+  },
+  renderProfiles() {
+    const c = load("cfg", {}), box = $("profList"); box.innerHTML = "";
+    (c.profiles || []).forEach((p, i) => {
+      const d = document.createElement("div"); d.className = "prof";
+      d.innerHTML = `<div class="top"><input placeholder="Name, z. B. Lokal" autocapitalize="off"><button class="sec" style="margin-left:auto">✕</button></div>
+        <div class="fields">
+          <input placeholder="Drucker-IP" inputmode="decimal" autocapitalize="off">
+          <input placeholder="Kamera-Stream-URL" autocapitalize="off">
+          <input placeholder="Kamera-Benutzer (optional)" autocapitalize="off">
+          <input placeholder="Kamera-Passwort (optional)" autocapitalize="off">
+          <input placeholder="Einzelbild-URL (optional, sonst …/shot.jpg)" autocapitalize="off" style="grid-column:1/-1">
+        </div>`;
+      d.querySelector(".top input").value = p.name || "";
+      const f = d.querySelectorAll(".fields input");
+      f[0].value = p.ip || ""; f[1].value = p.cam || ""; f[2].value = p.camUser || ""; f[3].value = p.camPass || ""; f[4].value = p.shot || "";
+      d.querySelector(".top button").onclick = () => {
+        const c2 = load("cfg", {});
+        c2.profiles.splice(i, 1);
+        if (!c2.profiles.length) c2.profiles.push({ name: "Lokal", ip: "", cam: "" });
+        if (c2.activeIdx >= c2.profiles.length) c2.activeIdx = 0;
+        save("cfg", c2); this.fillProfileSelect(); this.renderProfiles(); this.applyCam();
+      };
+      box.appendChild(d);
+    });
+    $("profAdd").onclick = () => {
+      const c2 = load("cfg", {});
+      c2.profiles.push({ name: "Unterwegs", ip: "", cam: "" }); save("cfg", c2);
+      this.fillProfileSelect(); this.renderProfiles();
+    };
+    $("profSave").onclick = () => {
+      const c2 = load("cfg", {});
+      c2.profiles = [...document.querySelectorAll("#profList .prof")].map(d => {
+        const f = d.querySelectorAll(".fields input");
+        return { name: d.querySelector(".top input").value.trim() || "Profil",
+          ip: f[0].value.trim(), cam: f[1].value.trim(), camUser: f[2].value.trim(),
+          camPass: f[3].value.trim(), shot: f[4].value.trim() };
+      });
+      if (!c2.profiles.length) c2.profiles.push({ name: "Lokal", ip: "", cam: "" });
+      if (c2.activeIdx >= c2.profiles.length) c2.activeIdx = 0;
+      save("cfg", c2); this.fillProfileSelect();
+      $("ip").value = this.curProfile().ip || "";
+      this.applyCam(); this.emit("info", "Verbindungen gespeichert – aktiv: " + (this.curProfile().name || ""));
+    };
+  },
+  // -------------------------------------------------------------------------
+  // Kamera (MJPEG-Stream oder sparsame Einzelframes, Taschenlampe, Vollbild)
+  // -------------------------------------------------------------------------
+  camAuthHeaders(prof) {
+    const h = {};
+    if (prof.camUser) h["Authorization"] = "Basic " + btoa(unescape(encodeURIComponent(`${prof.camUser}:${prof.camPass || ""}`)));
+    return h;
+  },
+  camBase(prof) { try { return new URL(prof.cam).origin; } catch (e) { return null; } },
+  camStreamUrl(prof) {   // Zugangsdaten in die URL – ein <img> kann keine Header senden
+    if (!prof.cam) return "";
+    try { const u = new URL(prof.cam); if (prof.camUser) { u.username = prof.camUser; u.password = prof.camPass || ""; } return u.href; }
+    catch (e) { return prof.cam; }
+  },
+  camShotUrl(prof) {   // Einzelbild: eigene URL oder Standard pfad der Kamera-App
+    try {
+      const u = new URL(prof.shot || prof.cam);
+      u.username = u.password = ""; u.search = "";
+      if (!prof.shot) u.pathname = "/shot.jpg";
+      return u.href;
+    } catch (e) { return prof.shot || prof.cam; }
+  },
+  applyCam() {
+    const prof = this.curProfile();
+    this.stopStillTimer();
+    const img = $("camImg"), st = $("camStatus");
+    this.camState.torch = false; this.torchLabel();
+    const has = !!(prof && prof.cam);
+    $("camTorch").style.display = $("camBigTorch").style.display = has ? "" : "none";
+    if (!has) { img.removeAttribute("src"); st.textContent = "keine Kamera eingetragen – unter „Mehr → Verbindungen“ einrichten"; return; }
+    const host = (this.camBase(prof) || prof.cam).replace(/^https?:\/\//, "");
+    if (this.camState.still) { st.textContent = `Einzelbild: ${host}`; this.camStillTick(); }
+    else { st.textContent = `Stream: ${host}`; img.src = this.camStreamUrl(prof); }
+  },
+  stopStillTimer() {
+    if (this.camState.timer) { clearTimeout(this.camState.timer); this.camState.timer = null; }
+    if (this.camState.objUrl) { URL.revokeObjectURL(this.camState.objUrl); this.camState.objUrl = null; }
+  },
+  async camStillTick() {
+    const prof = this.curProfile();
+    if (!prof || !prof.cam || !this.camState.still) return;
+    try {
+      const u = new URL(this.camShotUrl(prof)); u.searchParams.set("_", Date.now());
+      const r = await fetch(u.href, { headers: this.camAuthHeaders(prof), cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const b = await r.blob();
+      if (this.camState.objUrl) URL.revokeObjectURL(this.camState.objUrl);
+      this.camState.objUrl = URL.createObjectURL(b);
+      $("camImg").src = this.camState.objUrl;
+    } catch (e) {
+      $("camStatus").textContent = `Einzelbild fehlgeschlagen: ${e.message} – Kamera-URL/Benutzer prüfen (funktioniert die URL im Browser?)`;
+    }
+    const every = Math.max(1, parseInt($("camEvery").value, 10) || 2);
+    this.camState.timer = setTimeout(() => this.camStillTick(), every * 1000);
+  },
+  toggleStill() {
+    this.camState.still = !this.camState.still;
+    const label = this.camState.still ? "Stream" : "Einzelframes";
+    $("camStill").textContent = label; $("camBigStill").textContent = label;
+    save("cfg", { ...load("cfg", {}), camStill: this.camState.still });
+    this.applyCam();
+  },
+  torchLabel() { const t = this.camState.torch ? "Taschenlampe aus" : "Taschenlampe"; $("camTorch").textContent = t; $("camBigTorch").textContent = t; },
+  async camTorch() {
+    const prof = this.curProfile(), base = prof && this.camBase(prof);
+    if (!base) return;
+    this.camState.torch = !this.camState.torch; this.torchLabel();
+    try { await fetch(base + (this.camState.torch ? "/enabletorch" : "/disabletorch"), { headers: this.camAuthHeaders(prof) }); }
+    catch (e) { this.emit("warn", `Taschenlampe: ${e.message} – die Steuerung geht nur mit der App „IP Webcam“ auf dem Kamera-Handy`); }
+  },
+  camFullscreen(on) {
+    const big = $("camBig");
+    if (on) { big.insertBefore($("camImg"), big.firstChild); big.style.display = "flex"; if (Bridge && Bridge.keepScreenOn) Bridge.keepScreenOn(true); }
+    else { $("camWrap").insertBefore($("camImg"), $("camStatus")); big.style.display = "none";
+           if (Bridge && Bridge.keepScreenOn) Bridge.keepScreenOn(!!load("cfg", {}).keepOn); }
+  },
+  sendGcode() {
+    const v = $("gcode").value.trim();
+    if (!v) return;
+    if (!this.printer) return this.emit("warn", "Erst verbinden");
+    this.printer.send(v);
+    this.gcodeHist = [v, ...this.gcodeHist.filter(x => x !== v)].slice(0, 8);
+    save("cfg", { ...load("cfg", {}), gcodeHist: this.gcodeHist });
+    this.renderGcodeHist(); $("gcode").value = "";
+  },
+  renderGcodeHist() {
+    const box = $("gcodeHist"); box.innerHTML = "";
+    for (const cmd of this.gcodeHist) {
+      const b = document.createElement("button"); b.className = "sec"; b.textContent = cmd;
+      b.onclick = () => { $("gcode").value = cmd; this.sendGcode(); };
+      box.appendChild(b);
+    }
   },
   copyLog() {
     const text = this.logLines.join("\n");

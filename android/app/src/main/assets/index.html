@@ -3,21 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
 <title>Ender 3 V3 KE Monitor</title>
 <style>
-  :root { --bg:#f4f5f7; --card:#fff; --ink:#1d2329; --mute:#6b7680; --line:#e3e6ea; --accent:#d9480f;
-          --blue:#1c7ed6; --ok:#2b8a3e; --warn:#b36b00; --bad:#c92a2a; }
+  :root { --bg:#0f1317; --card:#1a2129; --ink:#e8edf2; --mute:#8b98a5; --line:#2b3440; --accent:#ff7a45;
+          --blue:#4dabf7; --ok:#51cf66; --warn:#fab005; --bad:#ff6b6b; }
   * { box-sizing: border-box; }
   html, body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  header { position:sticky; top:0; z-index:5; background:var(--card); border-bottom:1px solid var(--line); padding:max(10px, env(safe-area-inset-top)) 12px 10px; display:flex; gap:8px; align-items:center; }
-  header input { flex:1; min-width:0; font-size:16px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; }
-  button { font:inherit; border:0; border-radius:8px; padding:9px 14px; background:var(--ink); color:#fff; }
-  button.sec { background:#e9ecef; color:var(--ink); }
-  button.danger { background:var(--bad); }
+  header { position:sticky; top:0; z-index:5; background:var(--card); border-bottom:1px solid var(--line);
+           padding:max(10px, env(safe-area-inset-top)) 12px 10px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  header input { flex:1; min-width:130px; font-size:16px; padding:8px 10px; border:1px solid var(--line);
+                 border-radius:8px; background:var(--bg); color:var(--ink); }
+  header select { font-size:14px; padding:8px 6px; border:1px solid var(--line); border-radius:8px;
+                  background:var(--bg); color:var(--ink); max-width:38vw; }
+  button { font:inherit; border:0; border-radius:8px; padding:9px 14px; background:var(--accent); color:#1a0e06; font-weight:600; }
+  button.sec { background:#28313c; color:var(--ink); font-weight:400; }
+  button.danger { background:var(--bad); color:#200404; }
   button:disabled { opacity:.5; }
   #dot { font-size:13px; color:var(--mute); white-space:nowrap; }
   #dot.on { color:var(--ok); } #dot.off { color:var(--bad); }
-  main { padding:10px 10px 84px; }
+  main { padding:10px 10px 96px; }
   .tab { display:none; } .tab.active { display:block; }
   .grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:8px; }
   .grid .card { min-width:0; }
@@ -25,33 +30,55 @@
   .k { font-size:12px; color:var(--mute); } .v { font-size:16px; font-weight:600; overflow-wrap:anywhere; }
   .v.bad { color:var(--bad); } .v.ok { color:var(--ok); }
   canvas { width:100%; height:190px; display:block; margin-top:8px; background:var(--card); border:1px solid var(--line); border-radius:12px; }
-  #banner { display:none; margin:0 0 8px; background:#fff4e6; border:1px solid #ffd8a8; border-radius:12px; padding:10px 12px; }
-  #log { margin-top:8px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:6px 8px; font:12px/1.45 ui-monospace, Menlo, Consolas, monospace; max-height:46vh; overflow:auto; }
+  #banner { display:none; margin:0 0 8px; background:#33260f; border:1px solid #6b4e12; border-radius:12px; padding:10px 12px; }
+  #log { margin-top:8px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:6px 8px;
+         font:12px/1.45 ui-monospace, Menlo, Consolas, monospace; max-height:46vh; overflow:auto; }
   #log div { padding:1px 0; white-space:pre-wrap; word-break:break-word; }
-  .l-error, .l-alarm { color:var(--bad); font-weight:700; } .l-alarm { background:#fff0f0; }
-  .l-warn { color:var(--warn); } .l-dim { color:#98a1a9; } .l-push { color:var(--ok); font-weight:700; }
+  .l-error, .l-alarm { color:var(--bad); font-weight:700; } .l-alarm { background:rgba(255,107,107,.12); }
+  .l-warn { color:var(--warn); } .l-dim { color:#5d6b78; } .l-push { color:var(--ok); font-weight:700; }
   .row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin:8px 0 4px; }
-  h3 { font-size:14px; margin:14px 2px 6px; color:var(--mute); text-transform:uppercase; letter-spacing:.04em; }
-  .test { display:flex; gap:10px; align-items:flex-start; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; }
-  .test button { flex:0 0 auto; min-width:44px; } .test p { margin:0; font-size:13px; color:var(--mute); } .test b { display:block; font-size:15px; color:var(--ink); }
+  h3 { font-size:14px; margin:16px 2px 6px; color:var(--mute); text-transform:uppercase; letter-spacing:.04em; }
+  .test { display:flex; gap:10px; align-items:flex-start; background:var(--card); border:1px solid var(--line);
+          border-radius:12px; padding:10px 12px; margin-bottom:8px; }
+  .test button { flex:0 0 auto; min-width:44px; } .test p { margin:0; font-size:13px; color:var(--mute); }
+  .test b { display:block; font-size:15px; color:var(--ink); }
   .note { font-size:13px; color:var(--warn); margin:10px 2px; }
   table { width:100%; border-collapse:collapse; background:var(--card); border-radius:12px; overflow:hidden; font-size:13px; }
   td { padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; word-break:break-word; }
-  td:first-child { color:var(--mute); width:40%; } tr.new td { background:#fff3bf; }
-  nav { position:fixed; bottom:0; left:0; right:0; display:flex; background:var(--card); border-top:1px solid var(--line); padding-bottom:env(safe-area-inset-bottom); z-index:5; }
-  nav button { flex:1; background:none; color:var(--mute); border-radius:0; padding:12px 0; font-size:14px; }
+  td:first-child { color:var(--mute); width:40%; } tr.new td { background:#3d3413; }
+  nav { position:fixed; bottom:0; left:0; right:0; display:flex; background:var(--card); border-top:1px solid var(--line);
+        padding-bottom:env(safe-area-inset-bottom); z-index:5; }
+  nav button { flex:1; background:none; color:var(--mute); border-radius:0; padding:12px 0; font-size:13px; font-weight:400; }
   nav button.active { color:var(--accent); font-weight:700; }
-  #modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:10; align-items:center; justify-content:center; padding:20px; }
-  #modal .box { background:var(--card); border-radius:14px; padding:16px; max-width:460px; width:100%; }
+  #modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:10; align-items:center; justify-content:center; padding:20px; }
+  #modal .box { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; max-width:460px; width:100%; }
   #modal h4 { margin:0 0 8px; font-size:17px; } #modal p { white-space:pre-wrap; margin:0 0 14px; }
   #modal .btns { display:flex; gap:8px; justify-content:flex-end; }
   label.chk { font-size:13px; color:var(--mute); display:flex; align-items:center; gap:6px; }
   .list .card { margin-bottom:8px; font-size:13px; white-space:pre-wrap; }
+  input[type=text], input[type=number], input:not([type]) { background:var(--bg); color:var(--ink); }
+  /* ---- Kamera ---- */
+  .camwrap { padding:6px; }
+  #camImg { width:100%; min-height:120px; max-height:52vh; object-fit:contain; display:block; background:#000;
+            border-radius:8px; }
+  #camBig { display:none; position:fixed; inset:0; background:#000; z-index:20; flex-direction:column;
+            padding:max(8px, env(safe-area-inset-top)) 8px max(8px, env(safe-area-inset-bottom)); }
+  #camBig img { flex:1; width:100%; object-fit:contain; }
+  #camBig .bar { display:flex; gap:8px; justify-content:center; padding-top:8px; }
+  /* ---- Profile ---- */
+  .prof { border:1px solid var(--line); border-radius:10px; padding:8px; margin-bottom:8px; background:var(--bg); }
+  .prof .fields { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:6px; }
+  .prof input { width:100%; font-size:14px; padding:7px 8px; border:1px solid var(--line); border-radius:7px;
+                background:var(--card); color:var(--ink); }
+  .prof .top { display:flex; gap:6px; align-items:center; }
+  .prof .top input { font-weight:600; }
+  .gchist button { font-size:12px; padding:5px 9px; margin:3px 4px 0 0; }
 </style>
 </head>
 <body>
 <header>
-  <input id="ip" inputmode="decimal" placeholder="Drucker-IP, z. B. 192.168.178.85" autocomplete="off">
+  <select id="profile" title="Verbindungsprofil"></select>
+  <input id="ip" inputmode="decimal" placeholder="Drucker-IP, z. B. 192.168.43.85" autocomplete="off">
   <button id="connect">Verbinden</button>
   <span id="dot">● getrennt</span>
 </header>
@@ -63,6 +90,32 @@
     <canvas id="chart"></canvas>
     <div class="row"><b>Protokoll</b><label class="chk"><input type="checkbox" id="onlyProblems"> nur Probleme</label></div>
     <div id="log"></div>
+  </section>
+
+  <section class="tab" id="tab-cam">
+    <div class="card camwrap" id="camWrap">
+      <img id="camImg" alt="">
+      <div class="k" id="camStatus" style="padding:6px 4px 2px">keine Kamera eingetragen – unter „Mehr → Verbindungen“ einrichten</div>
+    </div>
+    <div class="row">
+      <button class="sec" id="camReload">Neu laden</button>
+      <button class="sec" id="camStill">Einzelframes</button>
+      <button class="sec" id="camTorch" style="display:none">Taschenlampe</button>
+      <button id="camFS">Vollbild</button>
+    </div>
+    <div class="card">
+      <div class="row"><span class="k">Einzelbild alle</span>
+        <select id="camEvery" style="font-size:15px;padding:7px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)">
+          <option value="0">aus (Stream)</option>
+          <option value="1">1 s</option>
+          <option value="2" selected>2 s</option>
+          <option value="5">5 s</option>
+          <option value="10">10 s</option>
+        </select>
+      </div>
+      <p class="k">„Einzelframes“ lädt nur alle paar Sekunden ein Standbild – deutlich weniger Datenverbrauch
+        unterwegs über Mobilfunk/Tailscale als der Dauerstream. Taschenlampe und Vollbild funktionieren in beiden Modi.</p>
+    </div>
   </section>
 
   <section class="tab" id="tab-diag">
@@ -82,16 +135,32 @@
     <h3>Druck steuern</h3>
     <div class="row"><button class="sec" id="pause">Pause</button><button id="resume">Weiter</button>
       <button class="danger" id="stop">Stopp</button><button class="sec" id="restart">Neu starten</button></div>
+    <h3>Vorheizen</h3>
+    <div class="row">
+      <button class="sec" id="ph_pla">PLA 200/60</button>
+      <button class="sec" id="ph_petg">PETG 240/70</button>
+      <button class="sec" id="ph_abs">ABS 240/100</button>
+      <button class="sec" id="ph_off">Heizung aus</button>
+    </div>
+    <h3>G-Code-Konsole</h3>
+    <div class="card">
+      <div class="row" style="margin-top:0">
+        <input id="gcode" placeholder="z. B. G28, M106 S128 …" autocomplete="off" autocapitalize="none"
+               style="flex:1;min-width:150px;font-size:16px;padding:8px 10px;border:1px solid var(--line);border-radius:8px">
+        <button id="gcodeSend">Senden</button>
+      </div>
+      <div class="gchist" id="gcodeHist"></div>
+    </div>
     <h3>Geschwindigkeit</h3>
     <div class="card">
       <div class="row"><button class="sec" id="sm10">−10</button><button class="sec" id="sm5">−5</button>
-        <input id="speed" inputmode="numeric" value="100" style="width:64px;font-size:16px;padding:8px;border:1px solid var(--line);border-radius:8px;text-align:center">
+        <input id="speed" inputmode="numeric" value="100" style="width:64px;font-size:16px;padding:8px;border:1px solid var(--line);border-radius:8px;text-align:center;background:var(--bg);color:var(--ink)">
         <button class="sec" id="sp5">+5</button><button class="sec" id="sp10">+10</button><button id="sset">Setzen</button></div>
       <p class="k" id="speedInfo">Drucker meldet: –</p>
       <p id="mmsInfo" style="font-size:18px;font-weight:600;margin:10px 0 2px">Kopf gerade: – mm/s</p>
       <p class="k" id="mmsMore"></p>
       <div class="row"><span class="k">Höchstgeschwindigkeit mm/s (ab Werk 500)</span>
-        <input id="vmax" inputmode="numeric" value="500" style="width:64px;font-size:16px;padding:8px;border:1px solid var(--line);border-radius:8px;text-align:center">
+        <input id="vmax" inputmode="numeric" value="500" style="width:64px;font-size:16px;padding:8px;border:1px solid var(--line);border-radius:8px;text-align:center;background:var(--bg);color:var(--ink)">
         <button id="vset">Begrenzen</button></div>
     </div>
     <h3>Nachtmodus – leiser drucken</h3>
@@ -118,7 +187,7 @@
     <label class="chk card"><input type="checkbox" id="runout"> Meldet der Filamentsensor „leer“, pausiert die App den Druck selbst (zusätzlich zur Firmware)</label>
     <h3>Mehrfarbig nach Schichtplan</h3>
     <div class="card">
-      <div class="row"><input id="layers" inputmode="numeric" placeholder="z. B. 12, 30" style="flex:1;font-size:16px;padding:8px 10px;border:1px solid var(--line);border-radius:8px"><button id="setLayers">Übernehmen</button></div>
+      <div class="row"><input id="layers" inputmode="numeric" placeholder="z. B. 12, 30" style="flex:1;font-size:16px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)"><button id="setLayers">Übernehmen</button></div>
       <p class="k">Bei Beginn dieser Schichten pausiert der Drucker zum Wechsel (M600) und das Handy meldet sich. Filament wechseln, dann „Weiter“.</p>
     </div>
   </section>
@@ -134,6 +203,18 @@
       <div class="row"><span>Version <b id="ver"></b></span><button class="sec" id="checkUpdate">Nach Updates suchen</button></div>
       <div class="k" id="updState"></div>
     </div>
+    <div class="card">
+      <label class="chk" style="margin-bottom:8px"><input type="checkbox" id="notifyDone"> Benachrichtigung, wenn ein Druck beendet ist</label>
+      <label class="chk"><input type="checkbox" id="keepOn"> Bildschirm wach halten, solange die App offen ist</label>
+    </div>
+    <h3>Verbindungen (Drucker + Kamera)</h3>
+    <div class="card">
+      <p class="k" style="margin-top:0">Jedes Profil merkt sich Drucker-IP und Kamera-URL. „Lokal“ für das Heimnetz,
+        „Unterwegs“ für Tailscale vom Pixel aus – Einrichtung siehe README (Redmi Note 8 als Kamera und Weiterleitung).
+        Oben im Kopf lässt sich das aktive Profil jederzeit wechseln; die App verbindet sich dann automatisch neu.</p>
+      <div id="profList"></div>
+      <div class="row" style="margin-bottom:0"><button class="sec" id="profAdd">+ Profil</button><button id="profSave">Speichern</button></div>
+    </div>
     <h3>Fehlerstatistik</h3>
     <div class="list" id="stats"></div>
     <h3>Letzte Fehler-Analysen</h3>
@@ -142,17 +223,24 @@
     <div class="list" id="zlog"></div>
     <h3>Diagnose-Ergebnisse</h3>
     <div class="list" id="diagres"></div>
-    <div class="row"><button class="sec" id="copyLog">Protokoll kopieren</button><button class="sec" id="clearData">Gespeicherte Daten löschen</button></div>
+    <div class="row"><button class="sec" id="copyLog">Protokoll teilen</button><button class="sec" id="clearData">Gespeicherte Daten löschen</button></div>
   </section>
 </main>
 
 <nav>
   <button data-tab="live" class="active">Live</button>
-  <button data-tab="diag">Diagnose</button>
+  <button data-tab="cam">Kamera</button>
   <button data-tab="fil">Druck</button>
+  <button data-tab="diag">Diagnose</button>
   <button data-tab="values">Werte</button>
   <button data-tab="more">Mehr</button>
 </nav>
+
+<div id="camBig"><div class="bar">
+  <button class="sec" id="camBigTorch">Taschenlampe</button>
+  <button class="sec" id="camBigStill">Einzelframes</button>
+  <button id="camBigClose">Schließen</button>
+</div></div>
 
 <div id="modal"><div class="box"><h4 id="mTitle"></h4><p id="mText"></p>
   <div class="btns"><button class="sec" id="mNo">Nein</button><button id="mYes">Ja</button></div></div></div>
